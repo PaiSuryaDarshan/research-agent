@@ -8,10 +8,11 @@ from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.queries import generate
+from .agents.research.queries import QueryPlan, generate
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import measure_recall
 from .llm.lmstudio import LMStudioError, local_client
+from .pipeline import Pipeline
 
 
 def _screen(args: argparse.Namespace) -> int:
@@ -107,14 +108,60 @@ def _queries(args: argparse.Namespace) -> int:
     except (LMStudioError, ValueError) as error:
         print(error, file=sys.stderr)
         return 2
+    _print_scope(plan)
+    return 0
+
+
+def _print_scope(plan: QueryPlan) -> None:
     print(f"Anchor: {plan['anchor'] or 'unavailable'}")
     print("Research questions")
     for number, question in enumerate(plan["questions"], start=1):
         print(f"{number}. {question}")
     print("Search queries")
-    for number, detail in enumerate(plan["query_details"], start=1):
+    details = {detail["query"]: detail for detail in plan["query_details"]}
+    for number, query in enumerate(plan["queries"], start=1):
+        detail = details.get(query)
+        if detail is None:
+            print(f"{number}. {query}")
+            continue
         appended = "yes" if detail["anchor_appended"] else "no"
-        print(f"{number}. {detail['query']} [{detail['branch']}; anchor appended: {appended}]")
+        print(f"{number}. {query} [{detail['branch']}; anchor appended: {appended}]")
+
+
+def _run(args: argparse.Namespace) -> int:
+    pipeline = None
+    try:
+        if args.resume is None:
+            pipeline = Pipeline.create(
+                args.topic, args.setup or "local",
+                max_per_query=50 if args.max_per_query is None else args.max_per_query,
+                max_candidates=300 if args.max_candidates is None else args.max_candidates,
+                criteria=args.criteria,
+            )
+        else:
+            pipeline = Pipeline(args.resume)
+        status = pipeline.run(approve=args.approve or args.yes)
+        if status == "awaiting_approval":
+            _print_scope(pipeline.read_scope())
+            print(f"Run folder: {pipeline.folder}")
+            print("You can edit scope.json in the run folder before approving.")
+            folder = str(pipeline.folder)
+            if any(character.isspace() for character in folder):
+                folder = f'"{folder}"'
+            print(f"Approve with: research-agent run --resume {folder} --approve")
+        else:
+            steps = pipeline.state["steps"]
+            screened = steps["screen"]
+            print(f"Kept after discovery: {steps['discover']['kept']}")
+            print(f"Kept after screening: {screened['kept']}")
+            print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
+            print(f"Run folder: {pipeline.folder}")
+    except Exception as error:
+        print(str(error) or type(error).__name__, file=sys.stderr)
+        folder = pipeline.folder if pipeline is not None else args.resume
+        if folder is not None:
+            print(f"Run folder: {folder}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -174,14 +221,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Create a science review with traceable citations.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="Run a review for a topic.")
-    run.add_argument("topic")
+    run = commands.add_parser("run", help="Generate a scope, discover papers, and screen them.")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("topic", nargs="?", help="Topic for a new run.")
+    source.add_argument("--resume", type=Path, metavar="FOLDER", help="Continue a saved run with its original options.")
+    approval = run.add_mutually_exclusive_group()
+    approval.add_argument("--approve", action="store_true", help="Approve the saved scope when resuming.")
+    approval.add_argument("--yes", action="store_true", help="Approve the generated scope automatically on a new run.")
     run.add_argument(
         "--setup",
         choices=("premium", "optimized", "budget", "local"),
-        default="local",
-        help="Model setup (default: %(default)s).",
+        help="Record the model setup for a new run (default: local).",
     )
+    run.add_argument("--max-per-query", type=int, metavar="N", help="Search results per query (default: 50).")
+    run.add_argument("--max-candidates", type=int, metavar="N", help="Ranked candidates to keep (default: 300).")
+    run.add_argument("--criteria", help="Additional inclusion criteria for screening.")
     discovery = commands.add_parser("discover", help="Find candidate works in OpenAlex.")
     discovery.add_argument("topic")
     discovery.add_argument("--query", action="append", help="Search query. Repeat for multiple queries.")
@@ -213,7 +267,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _screen(args)
     if args.command == "recall":
         return _recall(args)
-    print("pipeline not implemented yet")
-    print(f"Topic: {args.topic}")
-    print(f"Setup: {args.setup}")
-    return 0
+    if args.approve and args.resume is None:
+        run.error("--approve requires --resume")
+    if args.resume is not None:
+        if args.yes:
+            run.error("--yes is for new runs. Use --approve with --resume.")
+        if any(value is not None for value in (args.setup, args.max_per_query, args.max_candidates, args.criteria)):
+            run.error("--resume uses the saved setup, discovery options, and screening criteria")
+    return _run(args)
