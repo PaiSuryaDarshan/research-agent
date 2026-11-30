@@ -81,7 +81,15 @@ def _prompt(candidate: Candidate, metadata: dict, criteria: str | None) -> str:
     }, ensure_ascii=False)
 
 
-def _decide(client: LMStudioClient, candidate: Candidate, prompt: str, digest: str) -> CacheEntry:
+def screening_request(
+    candidate: Candidate, metadata: dict, criteria: str | None, model: str,
+) -> tuple[str, str]:
+    prompt = _prompt(candidate, metadata, criteria)
+    fingerprint = json.dumps([model, SYSTEM_PROMPT, prompt, DECISION_SCHEMA], sort_keys=True)
+    return prompt, sha256(fingerprint.encode("utf-8")).hexdigest()
+
+
+def screen_candidate(client: LMStudioClient, candidate: Candidate, prompt: str, digest: str) -> CacheEntry:
     raw = client.chat_json(SYSTEM_PROMPT, prompt, DECISION_SCHEMA)
     try:
         result = Decision.model_validate(raw)
@@ -133,13 +141,11 @@ def screen_run(
                 if progress:
                     progress(index, len(candidates), cache_hits)
                 continue
-            prompt = _prompt(candidate, metadata, criteria)
-            fingerprint = json.dumps([client.model, SYSTEM_PROMPT, prompt, DECISION_SCHEMA], sort_keys=True)
-            digest = sha256(fingerprint.encode("utf-8")).hexdigest()
+            prompt, digest = screening_request(candidate, metadata, criteria, client.model)
             key = candidate.openalex_id, digest
             entry = cache.get(key)
             if entry is None:
-                entry = _decide(client, candidate, prompt, digest)
+                entry = screen_candidate(client, candidate, prompt, digest)
                 if needs_separator:
                     output.write("\n")
                     needs_separator = False

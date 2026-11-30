@@ -18,4 +18,5 @@ data/*
 runs/
 outputs/
 benchmark/results/raw/
+benchmark/screening/*.csv
 pytest-cache-files-*/

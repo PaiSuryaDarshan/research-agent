@@ -14,6 +14,7 @@ from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, norm
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
 from .benchmark_tools.preprints import count_preprints
+from .benchmark_tools.screening import evaluate_screening, sample_screening
 from .llm.lmstudio import LMStudioError, local_client
 from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
 
@@ -408,6 +409,43 @@ def _recall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _screening_sample(args: argparse.Namespace) -> int:
+    try:
+        runs = [_resolve_folder(folder) for folder in args.runs]
+        count = sample_screening(args.out, runs=runs, n=args.n, seed=args.seed)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Could not sample screening results: {error}", "research-agent screening-sample --help")
+    print(f"Wrote {count} papers to {args.out}")
+    return 0
+
+
+def _eval_screening(args: argparse.Namespace) -> int:
+    if not args.labels.is_file():
+        return _error("Label CSV not found.", "research-agent eval-screening --help")
+    try:
+        with local_client(model=args.model) as client:
+            result, false_excludes = evaluate_screening(args.labels, client, label=args.label)
+    except LMStudioError as error:
+        flags = f" --model {_quote(args.model)}" if args.model else ""
+        if args.label:
+            flags += f" --label {_quote(args.label)}"
+        return _error(error, _folder_command("eval-screening", args.labels, flags=flags))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Could not evaluate screening: {error}", "research-agent eval-screening --help")
+    _print_paper_line(f"Evaluation: {result['label']} | Model: {result['model']}")
+    print(f"Recall: {result['recall']:.2%} | Precision: {result['precision']:.2%} | F2: {result['f2']:.2%}")
+    print(f"Papers: {result['n']} | TP: {result['tp']} | FP: {result['fp']} | "
+          f"TN: {result['tn']} | FN: {result['fn']} | Cached: {result['cached']} | Errors: {result['errors']}")
+    print(f"Minutes: {result['minutes']:.2f} | Tokens in: {result['tokens_in']} | "
+          f"Tokens out: {result['tokens_out']} | Total tokens: {result['tokens']}")
+    print("False excludes (paper ID | reason)")
+    if not false_excludes:
+        print("None.")
+    for paper_id, reason in false_excludes:
+        _print_paper_line(f"{paper_id} | {reason}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _ArgumentParser(
         prog="research-agent",
@@ -468,6 +506,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     recall.add_argument("--cap", type=int, metavar="N", help="Recalculate recall offline from a saved recall baseline.")
     preprints = commands.add_parser("preprints", help="Count papers by preprint server in a saved discovery run.")
     preprints.add_argument("folder", type=Path, help="Saved discovery folder.")
+    sample = commands.add_parser("screening-sample", help="Sample previously screened papers for labelling.")
+    sample.add_argument("--runs", nargs="+", action="extend", default=[], type=Path, metavar="FOLDER",
+                        help="Run folders (default: screened runs under data/runs).")
+    sample.add_argument("--n", type=int, default=100, help="Maximum sample size (default: 100).")
+    sample.add_argument("--seed", type=int, default=1, help="Sampling seed (default: 1).")
+    sample.add_argument("--out", required=True, type=Path, metavar="CSV", help="New CSV under benchmark/screening.")
+    evaluation = commands.add_parser("eval-screening", help="Evaluate screening against labelled papers.")
+    evaluation.add_argument("labels", type=Path, metavar="LABELS.csv", help="CSV with include or exclude labels.")
+    evaluation.add_argument("--model", metavar="ID", help="LM Studio model ID (default: configured model).")
+    evaluation.add_argument("--label", metavar="NAME", help="Evaluation name (default: CSV stem).")
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(arguments)
     if args.command in {"discover", "queries"}:
@@ -493,6 +541,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _recall(args)
     if args.command == "preprints":
         return _preprints(args)
+    if args.command == "screening-sample":
+        return _screening_sample(args)
+    if args.command == "eval-screening":
+        return _eval_screening(args)
     if args.approve and args.resume is None:
         run.error("--approve requires --resume")
     if args.resume is not None:

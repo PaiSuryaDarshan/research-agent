@@ -20,10 +20,10 @@ class LMStudioError(Exception):
 
 
 @contextmanager
-def local_client() -> Iterator["LMStudioClient"]:
+def local_client(*, model: str | None = None) -> Iterator["LMStudioClient"]:
     settings = dotenv_values(Path(".env"), interpolate=False)
     base = settings.get("LMSTUDIO_BASE_URL") or getenv("LMSTUDIO_BASE_URL") or "http://localhost:1234"
-    model = settings.get("LMSTUDIO_MODEL") or getenv("LMSTUDIO_MODEL")
+    model = model or settings.get("LMSTUDIO_MODEL") or getenv("LMSTUDIO_MODEL")
     if not model:
         raise LMStudioError("Set LMSTUDIO_MODEL in .env to the local Qwen model ID.")
     try:
