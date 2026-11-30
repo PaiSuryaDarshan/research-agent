@@ -40,7 +40,9 @@ def stages(tmp_path, monkeypatch):
     )
     for name, mock in vars(actions).items():
         monkeypatch.setattr(pipeline, name, mock)
-    monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext("fake client"))
+    monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext(SimpleNamespace(
+        model="fake-qwen", calls=2, total_tokens_in=30, total_tokens_out=12,
+    )))
     return actions
 
 
@@ -85,20 +87,43 @@ def test_resume_with_approval_finishes_and_reuses_options(stages, capsys):
     assert state["approval"]["at"].endswith("+00:00")
     assert stages.confirm_scope.call_args.args[0] == {**stages.generate.return_value, "topic": "Capture"}
     assert all(step["status"] == "done" and step["attempts"] == 1 for step in state["steps"].values())
-    stages.generate.assert_called_once_with("Capture")
+    assert stages.generate.call_args.args == ("Capture",)
+    assert stages.generate.call_args.kwargs["client"].model == "fake-qwen"
     stages.discover.assert_called_once_with(
         "Capture", ["carbon capture sorbents"], 12, max_candidates=9, feedback_anchor="carbon capture",
         sources=("openalex", "arxiv"),
     )
     assert stages.save_run.call_args.kwargs["runs_dir"] == folder
     assert state["steps"]["discover"]["paths"]["discovery"] == "discovery"
-    stages.screen_run.assert_called_once_with(folder / "discovery", "fake client", criteria="Lab studies")
+    stages.screen_run.assert_called_once_with(
+        folder / "discovery", stages.generate.call_args.kwargs["client"], criteria="Lab studies",
+    )
     output = capsys.readouterr().out
     assert "Kept after discovery: 8" in output
     assert "arXiv: 0 hits, 0 matched, 0 arXiv-only kept" in output
     assert "Kept after screening: 5" in output
     assert "Screening tokens: 1200 | Minutes: 1.25" in output
     assert f"Run folder: {folder}" in output
+
+
+def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
+    tick = iter(range(100))
+    monkeypatch.setattr(pipeline, "monotonic", lambda: next(tick))
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    steps = read_state(folder)["steps"]
+    for name, step in steps.items():
+        assert step["started_at"].endswith("+00:00") and step["finished_at"].endswith("+00:00")
+        assert step["seconds"] == (2 if name == "approve_scope" else 1)
+    for name in ("queries", "screen"):
+        step = steps[name]
+        assert (step["model"], step["tokens_in"], step["tokens_out"], step["calls"]) == ("fake-qwen", 30, 12, 2)
+    capsys.readouterr()
+    assert main(["status", str(folder)]) == 0
+    output = capsys.readouterr().out
+    assert "seconds: 1.00 | model: fake-qwen | tokens_in: 30 | tokens_out: 12 | calls: 2" in output
+    assert "Totals: 5.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
 
 
 def test_run_persists_no_arxiv_through_resume(stages):

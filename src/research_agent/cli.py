@@ -246,10 +246,25 @@ def _status(args: argparse.Namespace) -> int:
         lines = [f"Topic: {state['topic']}", f"Run status: {state['status']}", "Steps:"]
         for name in state.get("step_order", steps):
             step = steps[name]
-            lines.append(
+            seconds = step.get("seconds")
+            duration = f"{seconds:.2f}" if seconds is not None else "-"
+            line = (
                 f"  {name}: {step['status']} | attempts: {step['attempts']} "
-                f"| total_attempts: {step['total_attempts']} | error: {step.get('error') or '-'}"
+                f"| total_attempts: {step['total_attempts']} | error: {step.get('error') or '-'} "
+                f"| seconds: {duration}"
             )
+            if "calls" in step:
+                line += (
+                    f" | model: {step.get('model') or '-'} | tokens_in: {step['tokens_in']} "
+                    f"| tokens_out: {step['tokens_out']} | calls: {step['calls']}"
+                )
+            lines.append(line)
+        totals = {name: sum(step.get(name, 0) for step in steps.values())
+                  for name in ("seconds", "tokens_in", "tokens_out", "calls")}
+        lines.append(
+            f"Totals: {totals['seconds']:.2f} seconds | tokens_in: {totals['tokens_in']} "
+            f"| tokens_out: {totals['tokens_out']} | calls: {totals['calls']}"
+        )
         approval = state.get("approval")
         lines.append(f"Approval: {approval['method']} at {approval['at']}" if approval else "Approval: none")
         lines.append(f"Scope edits: {len(state.get('scope_edits', []))}")

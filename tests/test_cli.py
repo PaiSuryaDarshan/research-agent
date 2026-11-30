@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,7 +11,10 @@ from research_agent.cli import main
 @pytest.fixture(autouse=True)
 def local_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(pipeline, "generate", lambda topic: {
+    monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext(SimpleNamespace(
+        model="fake", calls=0, total_tokens_in=0, total_tokens_out=0,
+    )))
+    monkeypatch.setattr(pipeline, "generate", lambda topic, *, client: {
         "anchor": topic, "questions": [], "queries": [topic], "query_details": [],
     })
 

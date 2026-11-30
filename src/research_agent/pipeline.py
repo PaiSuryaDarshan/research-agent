@@ -2,11 +2,13 @@ import ctypes
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from unicodedata import normalize
 
 import httpx
@@ -16,7 +18,7 @@ from .agents.research.models import DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexError
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
-from .llm.lmstudio import LMStudioError, local_client
+from .llm.lmstudio import LMStudioClient, LMStudioError, local_client
 
 RETRYABLE = (LMStudioError, OpenAlexError, httpx.HTTPError)
 MAX_ATTEMPTS = 2
@@ -105,8 +107,37 @@ def _write_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def _measure_step(step: dict) -> Iterator[None]:
+    start = monotonic()
+    step["started_at"] = step.get("started_at") or _now()
+    step["finished_at"] = None
+    try:
+        yield
+    finally:
+        step["finished_at"] = _now()
+        step["seconds"] = step.get("seconds", 0.0) + (monotonic() - start)
+
+
+@contextmanager
+def _trace_model(step: dict) -> Iterator[LMStudioClient]:
+    step.setdefault("model", None)
+    for count in ("tokens_in", "tokens_out", "calls"):
+        step.setdefault(count, 0)
+    with local_client() as client:
+        step["model"] = client.model
+        try:
+            yield client
+        finally:
+            step["tokens_in"] += client.total_tokens_in
+            step["tokens_out"] += client.total_tokens_out
+            step["calls"] += client.calls
+
+
 def _queries(folder: Path, state: dict) -> dict:
-    _write_json(folder / "scope.json", generate(state["topic"]))
+    with _trace_model(state["steps"]["queries"]) as client:
+        scope = generate(state["topic"], client=client)
+    _write_json(folder / "scope.json", scope)
     return {"paths": {"scope": "scope.json"}}
 
 
@@ -178,7 +209,7 @@ def _discover(folder: Path, state: dict) -> dict:
 
 def _screen(folder: Path, state: dict) -> dict:
     discovery_folder = folder / state["steps"]["discover"]["paths"]["discovery"]
-    with local_client() as client:
+    with _trace_model(state["steps"]["screen"]) as client:
         stats = screen_run(discovery_folder, client, criteria=state["options"]["criteria"])
     return {
         "paths": {
@@ -230,7 +261,7 @@ class Pipeline:
             "steps": {
                 name: {
                     "status": "pending", "attempts": 0, "total_attempts": 0, "error": None,
-                    "started_at": None, "finished_at": None, "paths": {},
+                    "started_at": None, "finished_at": None, "seconds": 0.0, "paths": {},
                 }
                 for name, _ in STEPS
             },
@@ -337,18 +368,21 @@ class Pipeline:
             if step["status"] == "done":
                 continue
             if step["status"] == "failed":
-                step.update(status="pending", attempts=0, error=None, started_at=None, finished_at=None)
+                step.update(status="pending", attempts=0, error=None)
             if name == "approve_scope":
                 self.state["status"] = "awaiting_approval"
                 self._save()
                 if not approve:
                     return "awaiting_approval"
                 scope = self.read_scope()
-                try:
-                    approved = confirm_scope({**scope, "topic": self.state["topic"]})
-                except Exception:
-                    approved = False
+                with _measure_step(step):
+                    self._save()
+                    try:
+                        approved = confirm_scope({**scope, "topic": self.state["topic"]})
+                    except Exception:
+                        approved = False
                 if not approved:
+                    self._save()
                     return "approval_declined"
                 self.state["approval"] = {"method": "popup", "at": _now()}
                 self.state["approved_scope_digest"] = _scope_digest(self.state["topic"], scope)
@@ -362,21 +396,24 @@ class Pipeline:
             while step["attempts"] < MAX_ATTEMPTS:
                 self.state["status"] = "running"
                 step.update(status="pending", attempts=step["attempts"] + 1,
-                            total_attempts=step["total_attempts"] + 1,
-                            started_at=_now(), finished_at=None)
-                self._save()
+                            total_attempts=step["total_attempts"] + 1)
                 try:
-                    result = action(self.folder, self.state)
+                    with _measure_step(step):
+                        self._save()
+                        result = action(self.folder, self.state)
+                except KeyboardInterrupt:
+                    self._save()
+                    raise
                 except Exception as error:
                     detail = "An HTTP request failed." if isinstance(error, httpx.HTTPError) else str(error)
-                    step.update(error=detail or type(error).__name__, finished_at=_now())
+                    step["error"] = detail or type(error).__name__
                     if isinstance(error, RETRYABLE) and step["attempts"] < MAX_ATTEMPTS:
                         self._save()
                         continue
                     self.state["status"] = step["status"] = "failed"
                     self._save()
                     raise StepFailed(name, error) from error
-                step.update(result, status="done", error=None, finished_at=_now())
+                step.update(result, status="done", error=None)
                 self._save()
                 break
 

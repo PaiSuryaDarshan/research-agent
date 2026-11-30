@@ -46,6 +46,9 @@ class LMStudioClient:
         self.model = model
         self.tokens_in = 0
         self.tokens_out = 0
+        self.total_tokens_in = 0
+        self.total_tokens_out = 0
+        self.calls = 0
 
     def model_info(self) -> dict[str, str | int | None] | str:
         try:
@@ -92,6 +95,7 @@ class LMStudioClient:
 
     def _request(self, payload: dict[str, Any]) -> httpx.Response:
         for _ in range(2):
+            self.calls += 1
             try:
                 response = self._client.post(self._url, json=payload, timeout=120, follow_redirects=False)
             except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -111,4 +115,6 @@ class LMStudioClient:
             tokens_out = tokens_out if isinstance(tokens_out, int) and tokens_out >= 0 else 0
             self.tokens_in += tokens_in
             self.tokens_out += tokens_out
+            self.total_tokens_in += tokens_in
+            self.total_tokens_out += tokens_out
             logger.info("LM Studio usage: %d tokens in, %d tokens out", tokens_in, tokens_out)

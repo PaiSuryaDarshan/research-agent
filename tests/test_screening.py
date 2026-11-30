@@ -41,6 +41,9 @@ def test_chat_strips_think_block_and_tracks_usage():
         client = LMStudioClient(http, "http://localhost:1234", "qwen")
         assert client.chat_json("system", "user", DECISION_SCHEMA)["decision"] == "include"
         assert (client.tokens_in, client.tokens_out) == (10, 4)
+        assert client.chat_json("system", "user", DECISION_SCHEMA)["decision"] == "include"
+        assert (client.tokens_in, client.tokens_out) == (10, 4)
+        assert (client.total_tokens_in, client.total_tokens_out, client.calls) == (20, 8, 2)
 
 
 def test_invalid_json_retries_and_is_kept(tmp_path: Path):
