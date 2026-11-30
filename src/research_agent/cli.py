@@ -165,6 +165,46 @@ def _scope(args: argparse.Namespace) -> int:
     return 0
 
 
+def _latest_run() -> Path:
+    runs = Path("data/runs")
+    if runs.is_dir():
+        # Pipeline folder names start with a sortable UTC timestamp.
+        for folder in sorted(runs.iterdir(), reverse=True):
+            try:
+                if (folder / "state.json").is_file():
+                    return folder
+            except (OSError, ValueError):
+                continue
+    raise PipelineError("No saved pipeline runs found under data/runs.")
+
+
+def _status(args: argparse.Namespace) -> int:
+    try:
+        run = Pipeline(args.folder if args.folder is not None else _latest_run())
+        state = run.state
+        steps = state["steps"]
+        lines = [f"Topic: {state['topic']}", f"Run status: {state['status']}", "Steps:"]
+        for name in state.get("step_order", steps):
+            step = steps[name]
+            lines.append(
+                f"  {name}: {step['status']} | attempts: {step['attempts']} "
+                f"| total_attempts: {step['total_attempts']} | error: {step.get('error') or '-'}"
+            )
+        approval = state.get("approval")
+        lines.append(f"Approval: {approval['method']} at {approval['at']}" if approval else "Approval: none")
+        lines.append(f"Scope edits: {len(state.get('scope_edits', []))}")
+        for step, label in (("discover", "discovery"), ("screen", "screening")):
+            kept = steps.get(step, {}).get("kept")
+            if kept is not None:
+                lines.append(f"Kept after {label}: {kept}")
+        lines.append(f"Run folder: {run.folder}")
+    except (PipelineError, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Could not read run status: {error}", file=sys.stderr)
+        return 2
+    print("\n".join(lines))
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     pipeline = None
     try:
@@ -283,6 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     scope.add_argument("--add-question", action="append", default=[], metavar="Q", help="Append a research question.")
     scope.add_argument("--remove-question", action="append", default=[], type=int, metavar="N",
                        help="Remove research question N.")
+    status = commands.add_parser("status", help="Show a saved pipeline run's progress.")
+    status.add_argument("folder", nargs="?", type=Path, metavar="FOLDER", help="Run folder (default: latest run).")
     discovery = commands.add_parser("discover", help="Find candidate works in OpenAlex.")
     discovery.add_argument("topic")
     discovery.add_argument("--query", action="append", help="Search query. Repeat for multiple queries.")
@@ -312,6 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _queries(args)
     if args.command == "scope":
         return _scope(args)
+    if args.command == "status":
+        return _status(args)
     if args.command == "screen":
         return _screen(args)
     if args.command == "recall":

@@ -56,7 +56,7 @@ Already installed and configured on this PC. The commands below work in bash, cm
 ## Rules
 
 1. For literature searches, papers on a topic or literature reviews, always use this skill. Never switch to arxiv or any other skill instead.
-2. Always run step 1 first. Report a setup problem only if that command actually fails, and show its error.
+2. For a new search, always run step 1 first. Report a setup problem only if that command actually fails, and show its error.
 3. Approval happens only in the pop-up; you never approve on the user's behalf.
 4. Change the scope only with the scope command. Never create, edit or delete any file, including scope.json and state.json.
 5. Keep one run active at a time. Keep polling light because Hermes and screening share LM Studio.
@@ -64,3 +64,11 @@ Already installed and configured on this PC. The commands below work in bash, cm
 7. On completion, report only the CLI summary lines: Kept after discovery, Kept after screening, Screening tokens, Minutes, and Run folder. Then stop.
 8. Keep paper output files such as `screened.jsonl` and `candidates.jsonl` closed. Only if the user explicitly asks for a list may you read the titles and years needed for it. Never rank or summarise papers or report findings, numbers, or mechanisms from papers or abstracts.
 9. If asked what the papers say, explain that verified evidence comes from the evidence ledger in later pipeline steps, which are still pending.
+
+## Run status
+
+If the user asks how a run is going, run the status command and relay it. Leave out the folder to check the latest run.
+
+```python
+terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe status \"<run folder>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=False, pty=False)
+```

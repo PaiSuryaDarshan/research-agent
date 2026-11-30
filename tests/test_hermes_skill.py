@@ -57,6 +57,11 @@ def test_hermes_skill_requires_running_the_pipeline_first():
     assert "Never switch to arxiv" in skill
 
 
+def test_hermes_skill_checks_run_status():
+    skill = SKILL_PATH.read_text(encoding="utf-8")
+    assert 'research-agent.exe status \\"<run folder>\\"' in skill
+
+
 def test_hermes_skill_opens_popup_and_never_edits_files():
     skill = SKILL_PATH.read_text(encoding="utf-8")
     assert "Approval happens only in the pop-up" in skill
