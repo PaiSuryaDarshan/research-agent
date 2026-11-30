@@ -14,6 +14,6 @@ Once labels are ready, run the evaluation with a loaded LM Studio model.
 research-agent eval-screening benchmark/screening/labels_v1.csv --label v1
 ```
 
-Use `--model ID` to compare models on the same labels. The evaluation uses the production screening prompt with the topic, research questions, and paper fields in the CSV. Search queries, added screening criteria, paper type, and original abstract-source metadata are absent from the CSV. Both `include` and `unsure` count as positive. Minutes and tokens measure the current evaluation, and cache hits use zero new tokens.
+Use `--model ID` to compare models on the same labels. New samples include full abstracts and the saved screening context for the production prompt. Older CSVs can recover that context if their `source_run` points to the saved discovery folder. Otherwise the evaluator warns and uses the available fields. Both `include` and `unsure` count as positive. Minutes and tokens measure the current evaluation, and cache hits use zero new tokens.
 
 Each evaluation appends metrics and false-exclude IDs to `results.jsonl` and refreshes `RESULTS.md`. False-exclude reasons are printed locally.

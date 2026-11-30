@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from research_agent.agents.research.screening import DECISION_SCHEMA, SYSTEM_PROMPT
+from research_agent.agents.research.screening import DECISION_SCHEMA, SYSTEM_PROMPT, screen_run
 from research_agent.benchmark_tools.screening import LABEL_FIELDS, evaluate_screening
 from research_agent.cli import main
 
@@ -47,7 +47,7 @@ def test_sample_stratifies_by_run_and_decision_and_blinds_labels(tmp_path, monke
         (topic, decision): 1 for topic in ("Topic one", "Topic two") for decision in ("include", "unsure", "exclude")
     }
     assert {row["paper_id"] for row in rows}.isdisjoint({"W105", "W106", "W205", "W206"})
-    assert all(not row["label"] and not row["note"] and len(row["abstract"]) == 1500 for row in rows)
+    assert all(not row["label"] and not row["note"] and len(row["abstract"]) == 1600 for row in rows)
     repeat = out.with_stem("labels_repeat")
     assert main(["screening-sample", "--n", "6", "--seed", "5", "--out", str(repeat),
                  "--runs", "two", "one"]) == 0
@@ -137,3 +137,46 @@ def test_invalid_label_fails_before_any_model_call(tmp_path):
     with pytest.raises(ValueError, match="label must be include or exclude"):
         evaluate_screening(labels, fake, directory=tmp_path, cache_path=tmp_path / "cache.jsonl")
     assert fake.calls == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_evaluation_prompt_matches_screen_run(tmp_path, monkeypatch, legacy):
+    monkeypatch.chdir(tmp_path)
+    folder = Path("data/runs/source")
+    folder.mkdir(parents=True)
+    (folder / "run.json").write_text(json.dumps({
+        "topic": "Capture", "questions": ["Which materials?"], "queries": ["capture sorbents"],
+    }), encoding="utf-8")
+    write_jsonl(folder / "candidates.jsonl", [{
+        "openalex_id": "W1", "doi": "10.1234/a", "title": "A study", "year": 2026,
+        "venue": "arXiv", "type": "preprint", "abstract_source": "arxiv", "arxiv_published": "2026-01-01",
+        "abstract": "A" * 1600, "authors": [], "cited_by_count": 0, "rank": 1,
+        "referenced_works": [], "found_by": [],
+    }])
+    prompts = []
+
+    class RecordingModel(FakeModel):
+        def model_info(self):
+            return "unavailable"
+
+        def chat_json(self, system, user, schema):
+            prompts.append((system, user, schema))
+            return {"decision": "include", "reason": "Relevant."}
+
+    client = RecordingModel("fake")
+    screen_run(folder, client, criteria="Lab studies")
+    path = Path("benchmark/screening/labels_parity.csv")
+    assert main(["screening-sample", "--out", str(path)]) == 0
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        row, = csv.DictReader(file)
+    row["label"] = "include"
+    if legacy:
+        for key in ("queries", "criteria", "paper_type", "abstract_source"):
+            del row[key]
+        row["abstract"] = row["abstract"][:1500]
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+    evaluate_screening(path, client)
+    assert len(prompts) == 2 and prompts[0] == prompts[1]

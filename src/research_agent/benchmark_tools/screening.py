@@ -1,5 +1,7 @@
 import csv
 import json
+import logging
+import os
 from collections import deque
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
@@ -16,9 +18,12 @@ BENCHMARK_DIR = Path("benchmark/screening")
 CACHE_PATH = Path("data/cache/screening_eval.jsonl")
 LABEL_FIELDS = (
     "paper_id", "doi", "title", "year", "venue", "abstract", "topic", "research_questions",
+    "queries", "criteria", "paper_type", "abstract_source", "source_run",
     "label", "note", "_model_decision",
 )
 DECISIONS = ("include", "unsure", "exclude")
+CONTEXT_FIELDS = {"queries", "criteria", "paper_type", "abstract_source", "source_run"}
+logger = logging.getLogger(__name__)
 
 
 def _has_results(folder: Path) -> bool:
@@ -63,9 +68,13 @@ def _sample_rows(folder: Path) -> Iterator[dict]:
             continue
         yield {
             "paper_id": row["openalex_id"], "doi": row.get("doi"), "title": row["title"],
-            "year": row.get("year"), "venue": row.get("venue"), "abstract": (row.get("abstract") or "")[:1500],
+            "year": row.get("year"), "venue": row.get("venue"), "abstract": row.get("abstract") or "",
             "topic": metadata["topic"], "research_questions": json.dumps(metadata.get("questions", []),
                                                                           ensure_ascii=False),
+            "queries": json.dumps(metadata.get("queries", []), ensure_ascii=False),
+            "criteria": _criteria(folder, metadata), "paper_type": row.get("type"),
+            "abstract_source": row.get("abstract_source") or ("openalex" if row.get("abstract") else "none"),
+            "source_run": os.path.relpath(folder).replace("\\", "/") if folder.is_relative_to(Path.cwd()) else folder.as_posix(),
             "label": "", "note": "", "_model_decision": decision,
         }
 
@@ -120,11 +129,23 @@ def sample_screening(out: Path, *, runs: Sequence[Path] = (), n: int = 100, seed
     return len(sample)
 
 
-def _labelled(path: Path) -> list[tuple[Candidate, dict, str]]:
+def _criteria(folder: Path, metadata: dict) -> str | None:
+    screening = metadata.get("screening", {})
+    if "criteria" in screening:
+        return screening["criteria"]
+    state_path = folder.parent / "state.json"
+    if state_path.is_file():
+        return json.loads(state_path.read_text(encoding="utf-8")).get("options", {}).get("criteria")
+    return None
+
+
+def _labelled(path: Path) -> list[tuple[Candidate, dict, str | None, str]]:
     papers = []
+    runs = {}
+    missing_context = 0
     with path.open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
-        required = set(LABEL_FIELDS) - {"_model_decision", "note"}
+        required = set(LABEL_FIELDS) - {"_model_decision", "note"} - CONTEXT_FIELDS
         if not required.issubset(reader.fieldnames or []):
             raise ValueError("Label CSV is missing required screening columns.")
         for row in reader:
@@ -138,13 +159,35 @@ def _labelled(path: Path) -> list[tuple[Candidate, dict, str]]:
             questions = json.loads(row["research_questions"] or "[]")
             if not isinstance(questions, list) or any(not isinstance(item, str) for item in questions):
                 raise ValueError(f"Row {reader.line_num}: research_questions must be a JSON list of strings.")
+            metadata, original, criteria = {}, {}, None
+            legacy = bool(CONTEXT_FIELDS - {"source_run"} - row.keys())
+            source = row.get("source_run")
+            if legacy and source:
+                folder = Path(source.replace("\\", "/"))
+                if (folder / "run.json").is_file() and (folder / "candidates.jsonl").is_file():
+                    if folder not in runs:
+                        saved = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+                        runs[folder] = saved, {item["openalex_id"]: item for item in _jsonl(folder / "candidates.jsonl")}, _criteria(folder, saved)
+                    metadata, candidates, criteria = runs[folder]
+                    original = candidates.get(row["paper_id"], {})
+            if legacy and not original:
+                missing_context += 1
+            queries = json.loads(row["queries"] or "[]") if "queries" in row else metadata.get("queries", [])
+            if not isinstance(queries, list) or any(not isinstance(item, str) for item in queries):
+                raise ValueError(f"Row {reader.line_num}: queries must be a JSON list of strings.")
+            abstract = original.get("abstract", row["abstract"]) if legacy else row["abstract"]
+            abstract_source = row.get("abstract_source") or original.get("abstract_source")
             work = Candidate(
                 openalex_id=row["paper_id"], doi=row["doi"] or None, title=row["title"],
                 year=int(row["year"]) if row["year"] else None, venue=row["venue"] or None,
-                abstract=row["abstract"] or None, type=None, authors=[], cited_by_count=0,
+                abstract=abstract or None, type=row.get("paper_type", original.get("type")) or None,
+                abstract_source=abstract_source or ("openalex" if abstract else "none"), authors=[], cited_by_count=0,
                 found_by=[], referenced_works=[],
             )
-            papers.append((work, {"topic": row["topic"], "questions": questions, "queries": []}, label))
+            papers.append((work, {"topic": row["topic"], "questions": questions, "queries": queries},
+                           row.get("criteria", criteria), label))
+    if missing_context:
+        logger.warning("%d labelled papers lack saved screening context; evaluating with available fields.", missing_context)
     if not papers:
         raise ValueError("No labelled papers. Fill the label column with include or exclude.")
     return papers
@@ -192,8 +235,8 @@ def evaluate_screening(
     cache = _read_cache(cache_path)
     tp = fp = tn = fn = tokens_in = tokens_out = cached = errors = 0
     false_excludes = []
-    for work, metadata, truth in papers:
-        prompt, digest = screening_request(work, metadata, None, client.model)
+    for work, metadata, criteria, truth in papers:
+        prompt, digest = screening_request(work, metadata, criteria, client.model)
         key = (work.openalex_id, digest)
         result = cache.get(key)
         if result is None:

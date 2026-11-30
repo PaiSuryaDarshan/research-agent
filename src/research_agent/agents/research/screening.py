@@ -164,6 +164,7 @@ def screen_run(
 
     stats = _stats(rows)
     stats.update(
+        criteria=criteria,
         model=client.model, model_info=model_info, cache_hits=cache_hits,
         minutes_taken=(monotonic() - started) / 60,
     )
@@ -212,7 +213,7 @@ def _write_results(folder: Path, rows: list[tuple[Candidate, CacheEntry]]) -> No
                 writer.writerow([candidate.rank, candidate.year, candidate.title, entry.result.reason])
             else:
                 kept.append(json.dumps(
-                    candidate.model_dump() | entry.result.model_dump(), ensure_ascii=False
+                    candidate.model_dump(mode="json") | entry.result.model_dump(), ensure_ascii=False
                 ) + "\n")
     staged.replace(csv_path)
     _write_text_atomic(folder / "screened.jsonl", "".join(kept))
