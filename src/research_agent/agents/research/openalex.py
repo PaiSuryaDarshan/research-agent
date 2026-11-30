@@ -62,10 +62,11 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
     ]
     primary = work.get("primary_location") or {}
     source = primary.get("source") or {}
+    locations = [primary, *(work.get("locations") or [])]
     identifiers = [
         (work.get("doi"), False),
         *((value, key.casefold() == "arxiv") for key, value in (work.get("ids") or {}).items()),
-        *((location.get(field), False) for location in [primary, *(work.get("locations") or [])]
+        *((location.get(field), False) for location in locations
           if location for field in ("landing_page_url", "pdf_url")),
     ]
     return Candidate(
@@ -82,6 +83,12 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
         preprint_ids=list(dict.fromkeys(
             identifier for value, bare in identifiers
             if isinstance(value, str) and (identifier := arxiv_id(value, allow_bare=bare))
+        )),
+        repository_sources=list(dict.fromkeys(
+            host["display_name"] for location in locations
+            if location and (host := location.get("source")) and host.get("type") == "repository"
+            and host.get("display_name")
+            and (work.get("type") == "preprint" or location.get("version") == "submittedVersion")
         )),
         found_by=[query] if query is not None else [],
         via=[f"search:{query}"] if query is not None else [],

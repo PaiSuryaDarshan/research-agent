@@ -13,6 +13,7 @@ from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_ke
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
+from .benchmark_tools.preprints import count_preprints
 from .llm.lmstudio import LMStudioError, local_client
 from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
 
@@ -326,6 +327,21 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _preprints(args: argparse.Namespace) -> int:
+    try:
+        candidates, pool = count_preprints(args.folder)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return _error(f"Could not count preprints: {error}", "research-agent preprints --help")
+    print("Preprint server | Candidates | Pool")
+    for name in sorted(candidates.keys() | (pool or {}).keys(), key=str.casefold):
+        _print_paper_line(f"{name} | {candidates.get(name, 0)} | {pool.get(name, 0) if pool is not None else 'n/a'}")
+    if not candidates and not pool:
+        print("No identified preprint servers.")
+    if pool is None:
+        print("Pre-cut pool unavailable.")
+    return 0
+
+
 def _recall(args: argparse.Namespace) -> int:
     reference_flag = f" --reference {_quote(args.reference)}"
     retry = _folder_command("recall", args.folder, flags=reference_flag)
@@ -450,6 +466,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
     recall.add_argument("--cap", type=int, metavar="N", help="Recalculate recall offline from a saved recall baseline.")
+    preprints = commands.add_parser("preprints", help="Count papers by preprint server in a saved discovery run.")
+    preprints.add_argument("folder", type=Path, help="Saved discovery folder.")
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(arguments)
     if args.command in {"discover", "queries"}:
@@ -473,6 +491,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _screen(args)
     if args.command == "recall":
         return _recall(args)
+    if args.command == "preprints":
+        return _preprints(args)
     if args.approve and args.resume is None:
         run.error("--approve requires --resume")
     if args.resume is not None:

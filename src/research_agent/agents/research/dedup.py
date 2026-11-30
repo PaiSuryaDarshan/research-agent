@@ -89,6 +89,7 @@ def _merge(works: list[Candidate]) -> Candidate:
             abstract_source=abstract.abstract_source,
             primary_category=next((work.primary_category for work in works if work.primary_category), None),
             arxiv_published=next((work.arxiv_published for work in works if work.arxiv_published), None),
+            repository_sources=list(dict.fromkeys(name for work in works for name in work.repository_sources)),
         )
     return best.model_copy(update=updates)
 

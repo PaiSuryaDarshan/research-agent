@@ -40,6 +40,7 @@ class Candidate(BaseModel):
     via: list[str] = Field(default_factory=list)
     merged_ids: list[str] = Field(default_factory=list)
     preprint_ids: list[str] = Field(default_factory=list)
+    repository_sources: list[str] = Field(default_factory=list)
     source: SearchSource = "openalex"
     primary_category: str | None = None
     arxiv_published: date | None = None
