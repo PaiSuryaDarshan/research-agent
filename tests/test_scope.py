@@ -69,6 +69,18 @@ def test_scope_edits_use_original_numbers_and_keep_details_in_sync(paused_scope,
     assert "Approve with:" in output.out
 
 
+def test_fallback_warning_is_cleared_only_when_queries_change(paused_scope, capsys):
+    state_path, scope_path = paused_scope
+    plan = json.loads(scope_path.read_text(encoding="utf-8"))
+    plan["query_source"] = "fallback"
+    scope_path.write_text(json.dumps(plan), encoding="utf-8")
+    assert main(["scope", str(state_path.parent), "--add-question", "What degrades?"]) == 0
+    assert "WARNING: query generation failed" in capsys.readouterr().out
+    assert main(["scope", str(state_path.parent), "--add-query", "carbon sorbent degradation"]) == 0
+    assert "WARNING: query generation failed" not in capsys.readouterr().out
+    assert "query_source" not in json.loads(scope_path.read_text(encoding="utf-8"))
+
+
 @pytest.mark.parametrize(("flags", "message"), [
     (["--add-query", " "], "Query cannot be empty"),
     (["--add-question", ""], "Question cannot be empty"),

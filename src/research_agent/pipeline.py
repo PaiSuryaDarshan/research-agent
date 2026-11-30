@@ -100,6 +100,8 @@ def _approve_scope(folder: Path, state: dict) -> dict:
 
 def _scope_digest(topic: str, scope: QueryPlan) -> str:
     reviewed = [topic, scope["anchor"], scope["questions"], scope["queries"]]
+    if scope.get("query_source") == "fallback":
+        reviewed.append("fallback")
     return sha256(json.dumps(reviewed).encode("utf-8")).hexdigest()
 
 

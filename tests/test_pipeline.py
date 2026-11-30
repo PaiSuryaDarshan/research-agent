@@ -228,6 +228,31 @@ def test_popup_unavailable_without_visible_window_station(monkeypatch):
     user32.MessageBoxW.assert_not_called()
 
 
+def test_fallback_is_saved_and_warned_in_cli_and_popup(stages, monkeypatch, capsys):
+    stages.generate.return_value["query_source"] = "fallback"
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
+    assert saved["query_source"] == "fallback"
+    output = capsys.readouterr().out
+    assert output.index(pipeline.FALLBACK_WARNING) < output.index("Anchor:")
+
+    def visible_station(_station, _index, flags, _size, _needed):
+        flags._obj[2] = 1
+        return 1
+
+    user32 = SimpleNamespace(
+        GetProcessWindowStation=Mock(return_value=42),
+        GetUserObjectInformationW=visible_station,
+        MessageBoxW=Mock(return_value=1),
+    )
+    monkeypatch.setattr(pipeline.ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+    stages.confirm_scope.side_effect = pipeline._show_scope_dialog
+    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert pipeline.FALLBACK_WARNING in user32.MessageBoxW.call_args.args[1]
+    assert stages.discover.call_args.kwargs["feedback_anchor"] is None
+
+
 @pytest.mark.parametrize(("content", "problem"), [
     ("{", "Cannot read scope.json"),
     ('{"anchor": 3, "questions": [], "queries": ["query"]}', "anchor"),

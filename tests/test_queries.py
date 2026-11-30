@@ -74,12 +74,31 @@ def test_generation_retries_then_warns_and_falls_back(tmp_path: Path, caplog):
     path = tmp_path / "queries.jsonl"
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         model = LMStudioClient(http, "http://localhost:1234", "qwen")
-        assert generate(TOPIC, client=model, cache_path=path)["queries"] == [
-            "kinetic modelling of biomass pyrolysis"
-        ]
+        plan = generate(TOPIC, client=model, cache_path=path)
+        assert plan["queries"] == ["kinetic modelling of biomass pyrolysis"]
+        assert plan["query_source"] == "fallback"
     assert len(calls) == 2 and calls[0] == calls[1]
     assert "Using the topic alone" in caplog.text
     assert not path.exists()
+
+
+def test_cached_fallback_is_skipped_even_if_other_fields_pass_validation(tmp_path: Path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return model_response(SUGGESTIONS)
+
+    path = tmp_path / "queries.jsonl"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        model = LMStudioClient(http, "http://localhost:1234", "qwen")
+        good_plan = generate(TOPIC, client=model, cache_path=path)
+        row = json.loads(path.read_text(encoding="utf-8"))
+        row["query_source"] = "fallback"
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        assert generate(TOPIC, client=model, cache_path=path) == good_plan
+        assert generate(TOPIC, client=model, cache_path=path) == good_plan
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("manual", [False, True])
