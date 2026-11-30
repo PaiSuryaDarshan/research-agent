@@ -138,7 +138,8 @@ def test_retry_succeeds_on_second_attempt(stages):
     assert (step["status"], step["attempts"], step["error"]) == ("done", 2, None)
 
 
-def test_retry_exhaustion_records_failure_and_returns_two(stages, capsys):
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkpoint):
     stages.discover.side_effect = pipeline.OpenAlexError("OpenAlex unavailable")
     assert main(["run", "Capture", "--yes"]) == 2
     folder = run_folder()
@@ -146,11 +147,28 @@ def test_retry_exhaustion_records_failure_and_returns_two(stages, capsys):
     step = state["steps"]["discover"]
     assert state["status"] == "failed"
     assert (step["status"], step["attempts"], step["error"]) == ("failed", 2, "OpenAlex unavailable")
+    assert step["total_attempts"] == 2
     assert step["started_at"] and step["finished_at"]
     assert "OpenAlex unavailable" in capsys.readouterr().err
-    assert main(["run", "--resume", str(folder)]) == 2
     assert stages.discover.call_count == 2
     stages.screen_run.assert_not_called()
+    if legacy_checkpoint:
+        for saved_step in state["steps"].values():
+            del saved_step["total_attempts"]
+        (folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    stages.discover.side_effect = None
+    assert main(["run", "--resume", str(folder)]) == 0
+    state = read_state(folder)
+    assert state["status"] == "done"
+    step = state["steps"]["discover"]
+    assert (step["status"], step["attempts"], step["total_attempts"]) == ("done", 1, 3)
+    for name in ("queries", "approve_scope"):
+        assert state["steps"][name]["total_attempts"] == 1
+    stages.generate.assert_called_once()
+    assert stages.discover.call_count == 3
+    stages.save_run.assert_called_once()
+    stages.screen_run.assert_called_once()
 
 
 def test_yes_finishes_without_pause(stages, capsys):

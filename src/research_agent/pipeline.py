@@ -99,6 +99,9 @@ class Pipeline:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         self.state = _read_json(folder / "state.json")
+        # Older checkpoints have only the original cumulative attempt count.
+        for step in self.state["steps"].values():
+            step.setdefault("total_attempts", step["attempts"])
 
     @classmethod
     def create(
@@ -119,7 +122,7 @@ class Pipeline:
             },
             "steps": {
                 name: {
-                    "status": "pending", "attempts": 0, "error": None,
+                    "status": "pending", "attempts": 0, "total_attempts": 0, "error": None,
                     "started_at": None, "finished_at": None, "paths": {},
                 }
                 for name, _ in STEPS
@@ -139,6 +142,8 @@ class Pipeline:
             step = self.state["steps"][name]
             if step["status"] == "done":
                 continue
+            if step["status"] == "failed":
+                step.update(status="pending", attempts=0, error=None, started_at=None, finished_at=None)
             if name == "approve_scope" and not approve:
                 self.state["status"] = "awaiting_approval"
                 self._save()
@@ -153,6 +158,7 @@ class Pipeline:
             while step["attempts"] < MAX_ATTEMPTS:
                 self.state["status"] = "running"
                 step.update(status="pending", attempts=step["attempts"] + 1,
+                            total_attempts=step["total_attempts"] + 1,
                             started_at=_now(), finished_at=None)
                 self._save()
                 try:
