@@ -45,3 +45,9 @@ def test_hermes_skill_flags_exist_in_run_help(capsys):
     assert result.value.code == 0
     help_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", capsys.readouterr().out))
     assert skill_flags <= help_flags
+
+
+def test_hermes_skill_requires_running_the_pipeline_first():
+    skill = SKILL_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"(?im)^#{1,6}\s+Prerequisites\b", skill)
+    assert "Never switch to arxiv" in skill
