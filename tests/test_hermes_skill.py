@@ -29,6 +29,14 @@ def test_hermes_skill_frontmatter():
     assert metadata["name"] == "research-agent"
 
 
+def test_hermes_skill_uses_short_shell_neutral_instructions():
+    skill = SKILL_PATH.read_text(encoding="utf-8")
+    assert "& '" not in skill
+    assert "python.exe -c" not in skill
+    assert "D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe" in skill
+    assert len(skill.splitlines()) <= 120
+
+
 def test_hermes_skill_flags_exist_in_run_help(capsys):
     skill_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", SKILL_PATH.read_text(encoding="utf-8")))
     assert {"--resume", "--approve"} <= skill_flags
