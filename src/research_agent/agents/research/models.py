@@ -1,9 +1,12 @@
 import re
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-AbstractSource = Literal["openalex", "semantic_scholar", "s2_tldr", "crossref", "none"]
+AbstractSource = Literal["openalex", "arxiv", "semantic_scholar", "s2_tldr", "crossref", "none"]
+SearchSource = Literal["openalex", "arxiv"]
+DEFAULT_SOURCES: tuple[SearchSource, ...] = ("openalex", "arxiv")
 
 
 class SearchKeyword(BaseModel):
@@ -37,6 +40,10 @@ class Candidate(BaseModel):
     via: list[str] = Field(default_factory=list)
     merged_ids: list[str] = Field(default_factory=list)
     preprint_ids: list[str] = Field(default_factory=list)
+    source: SearchSource = "openalex"
+    primary_category: str | None = None
+    arxiv_published: date | None = None
+    selection_reason: Literal["new_preprint"] | None = None
     search_referenced_works: list[str] | None = None
     graph: float = 0.0
     cites_per_year: float = 0.0
@@ -73,6 +80,13 @@ class DiscoveryStats(BaseModel):
     duplicates_merged: dict[str, int] = Field(default_factory=lambda: dict.fromkeys(
         ("doi", "openalex", "arxiv", "title"), 0
     ))
+    arxiv_hits: dict[str, int] = Field(default_factory=dict)
+    arxiv_matched: int = 0
+    arxiv_only_kept: int = 0
+    new_preprint_slots_used: int = 0
+    arxiv_calls: int = 0
+    arxiv_failures: int = 0
+    arxiv_mapping_failures: int = 0
     api_calls: int
     backward_added: int = 0
     forward_added: int = 0
@@ -105,4 +119,6 @@ def is_work_id(identifier: str) -> bool:
 
 
 def work_id(value: str) -> str:
+    if value.startswith("arxiv:"):
+        return value.upper()
     return value.rstrip("/").rsplit("/", 1)[-1].upper()

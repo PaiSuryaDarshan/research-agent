@@ -131,6 +131,12 @@ class OpenAlexClient:
         )
         return works
 
+    def lookup_dois(self, dois: Sequence[str]) -> list[Candidate]:
+        urls = [f"https://doi.org/{doi}" for doi in dois]
+        values = [f'"{url}"' if "," in url else url for url in urls]
+        works, _ = self._read_page({"filter": "doi:" + "|".join(values), "per_page": "100"}, 100)
+        return works
+
     def resolve_doi(self, doi: str) -> str:
         response = self._get_page({"select": "id"}, doi_url(doi))
         try:

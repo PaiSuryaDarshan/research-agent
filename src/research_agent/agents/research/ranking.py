@@ -1,5 +1,6 @@
 import re
 from collections.abc import Sequence
+from datetime import UTC, date, datetime
 from math import log1p
 
 from .dedup import search_references
@@ -82,5 +83,21 @@ def rank_candidates(
     return ranked if max_candidates is None else cut_candidates(ranked, max_candidates)
 
 
-def cut_candidates(ranked: Sequence[Candidate], max_candidates: int) -> list[Candidate]:
-    return [work for work in ranked if work.rank <= max_candidates or work.foundational]
+def cut_candidates(
+    ranked: Sequence[Candidate], max_candidates: int, *,
+    new_preprint_slots: int = 15, today: date | None = None,
+) -> list[Candidate]:
+    today = today or datetime.now(UTC).date()
+    cutoff = today.replace(year=today.year - 2, day=28 if (today.month, today.day) == (2, 29) else today.day)
+    eligible = [
+        work for work in ranked
+        if work.rank > max_candidates and not work.foundational and work.source == "arxiv"
+        and work.arxiv_published is not None and cutoff <= work.arxiv_published <= today
+    ]
+    reserved = {
+        work.rank for work in sorted(eligible, key=lambda work: (-work.keyword, work.rank))[:new_preprint_slots]
+    }
+    return [
+        work.model_copy(update={"selection_reason": "new_preprint"}) if work.rank in reserved else work
+        for work in ranked if work.rank <= max_candidates or work.foundational or work.rank in reserved
+    ]

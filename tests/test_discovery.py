@@ -79,7 +79,7 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
     with client(handler) as http:
         candidates, stats = discover(
             "A topic!", queries, 50, client=OpenAlexClient(http, KEY),
-            expand=False, fill_abstracts=False,
+            expand=False, fill_abstracts=False, sources=("openalex",),
         )
     assert [item.found_by for item in candidates] == [queries, queries]
     assert [item.via for item in candidates] == [["search:first", "search:second"]] * 2
@@ -88,6 +88,13 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
         "total_before_dedup": 4,
         "total_after_dedup": 2,
         "duplicates_merged": {"doi": 1, "openalex": 1, "arxiv": 0, "title": 0},
+        "arxiv_hits": {},
+        "arxiv_matched": 0,
+        "arxiv_only_kept": 0,
+        "new_preprint_slots_used": 0,
+        "arxiv_calls": 0,
+        "arxiv_failures": 0,
+        "arxiv_mapping_failures": 0,
         "api_calls": 2,
         "backward_added": 0,
         "forward_added": 0,
@@ -98,7 +105,8 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
         "top_foundational": [],
         "abstracts_before": 0,
         "abstracts_after": 0,
-        "abstract_sources": dict.fromkeys(("openalex", "semantic_scholar", "s2_tldr", "crossref"), 0) | {"none": 2},
+        "abstract_sources": dict.fromkeys(("openalex", "arxiv", "semantic_scholar", "s2_tldr", "crossref"), 0)
+        | {"none": 2},
         "calls_per_api": {"openalex": 2, "semantic_scholar": 0, "crossref": 0},
         "abstract_lookup_failures": {},
     }
@@ -253,7 +261,7 @@ def test_discovery_keeps_journal_doi_over_arxiv_by_versionless_id(metadata):
     journal = work(2, doi="doi: https://doi.org/10.1234/Journal", cited_by_count=3, **metadata)
     with client(lambda _: httpx.Response(200, json={"results": [preprint, journal]})) as http:
         works, stats = discover("Topic", ["query"], 10, client=OpenAlexClient(http, KEY),
-                                expand=False, fill_abstracts=False)
+                                expand=False, fill_abstracts=False, sources=("openalex",))
     paper, = works
     assert paper.doi == "10.1234/journal"
     assert paper.preprint_ids == ["2402.01234"]
@@ -316,7 +324,8 @@ def test_discovery_merges_all_provenance_and_expands_only_search_seeds():
 
     with client(handler) as http:
         candidates, stats = discover(
-            "Topic", ["first", "second"], 25, client=OpenAlexClient(http, KEY), fill_abstracts=False
+            "Topic", ["first", "second"], 25, client=OpenAlexClient(http, KEY),
+            fill_abstracts=False, sources=("openalex",),
         )
     assert len(filters) == 3
     assert [filter_.split(",")[0] for filter_ in filters] == ["openalex_id:W3", "cites:W1", "cites:W2"]
@@ -404,7 +413,8 @@ def test_foundational_protection_adds_paper_after_cut(tmp_path: Path, monkeypatc
     ] + [work(4, display_name="Classic method", publication_year=1957)]
     http = client(lambda _: httpx.Response(200, json={"results": results}))
     monkeypatch.setattr(httpx, "Client", lambda **_: http)
-    assert main(["discover", "Topic", "--query", "Topic", "--max-candidates", "1", "--no-expand", "--no-abstracts"]) == 0
+    assert main(["discover", "Topic", "--query", "Topic", "--max-candidates", "1",
+                 "--no-expand", "--no-abstracts", "--no-arxiv"]) == 0
     folder, = Path("data/runs").iterdir()
     kept = [json.loads(line) for line in (folder / "candidates.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(row["rank"], row["foundational"]) for row in kept] == [(1, False), (4, True)]
@@ -423,7 +433,7 @@ def test_foundational_threshold_scales_or_uses_override(hits, override, expected
     with client(handler) as http:
         _, stats = discover(
             "Topic", ["first", "second"], hits // 2, expand=False, fill_abstracts=False,
-            client=OpenAlexClient(http, KEY), foundational_min=override,
+            client=OpenAlexClient(http, KEY), foundational_min=override, sources=("openalex",),
         )
     assert sum(stats.per_query_hits.values()) == hits
     assert stats.model_dump()["foundational_min"] == expected
@@ -443,7 +453,8 @@ def test_cli_no_expand_and_no_abstracts_skip_extra_calls(tmp_path: Path, monkeyp
     monkeypatch.setattr("research_agent.agents.research.discovery.httpx.Client", lambda **_: http)
     monkeypatch.setenv("OPENALEX_API_KEY", KEY)
     monkeypatch.chdir(tmp_path)
-    assert main(["discover", "topic", "--query", "topic", "--no-expand", "--no-abstracts", "--max-candidates", "1"]) == 0
+    assert main(["discover", "topic", "--query", "topic", "--no-expand",
+                 "--no-abstracts", "--no-arxiv", "--max-candidates", "1"]) == 0
     output = capsys.readouterr().out
     assert "API calls: 1" in output
     assert "After de-dup: 2" in output
@@ -529,6 +540,7 @@ def test_fallback_runs_after_cut_and_keeps_key_out_of_outputs(tmp_path: Path, ca
         candidates, stats = discover(
             "Topic", [], 2, client=OpenAlexClient(http, "openalex-test-key"),
             expand=False, max_candidates=1, abstract_lookup=AbstractLookup(fallback, fallback, s2_key=KEY),
+            sources=("openalex",),
         )
     assert (stats.abstracts_before, stats.abstracts_after) == (0, 1)
     assert stats.abstract_sources["crossref"] == 1

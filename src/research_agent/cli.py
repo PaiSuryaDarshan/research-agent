@@ -7,6 +7,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
+from .agents.research.models import DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
@@ -59,6 +60,7 @@ def _discover(args: argparse.Namespace) -> int:
             exclude=args.exclude,
             foundational_min=args.foundational_min,
             feedback_anchor=plan["anchor"],
+            sources=("openalex",) if args.no_arxiv else DEFAULT_SOURCES,
         )
         folder = save_run(
             args.topic, queries, args.max_per_query, candidates, stats, questions=plan["questions"],
@@ -70,6 +72,12 @@ def _discover(args: argparse.Namespace) -> int:
         return 2
     for query, hits in stats.per_query_hits.items():
         print(f"{query}: {hits} hits")
+    for query, hits in stats.arxiv_hits.items():
+        print(f"arXiv {query}: {hits} hits")
+    print(f"arXiv: {sum(stats.arxiv_hits.values())} hits, {stats.arxiv_matched} matched, "
+          f"{stats.arxiv_only_kept} arXiv-only kept")
+    print(f"arXiv new-preprint slots: {stats.new_preprint_slots_used} | Calls: {stats.arxiv_calls} "
+          f"| Failures: {stats.arxiv_failures} | OpenAlex mapping failures: {stats.arxiv_mapping_failures}")
     if stats.feedback_queries:
         print("Feedback queries (source | score | query)")
         for item in stats.feedback_queries:
@@ -85,7 +93,7 @@ def _discover(args: argparse.Namespace) -> int:
     if stats.top_foundational:
         print("Top foundational papers (search citations | year | title)")
         for paper in stats.top_foundational:
-            print(f"{paper.count} | {paper.year or '?'} | {paper.title}")
+            _print_paper_line(f"{paper.count} | {paper.year or '?'} | {paper.title}")
     print(f"Abstract coverage: {stats.abstracts_before}/{stats.kept} before, "
           f"{stats.abstracts_after}/{stats.kept} after")
     print("Abstract sources: " + ", ".join(f"{source}={count}" for source, count in stats.abstract_sources.items()))
@@ -99,8 +107,14 @@ def _discover(args: argparse.Namespace) -> int:
     if candidates:
         print("Rank | Year | Citations | Title")
         for work in candidates[:10]:
-            print(f"{work.rank} | {work.year or '?'} | {work.cited_by_count} | {work.title}")
+            _print_paper_line(f"{work.rank} | {work.year or '?'} | {work.cited_by_count} | {work.title}")
     return 0
+
+
+def _print_paper_line(text: str) -> None:
+    # A redirected Windows stream may use a legacy code page.
+    encoding = sys.stdout.encoding or "utf-8"
+    print(text.encode(encoding, errors="backslashreplace").decode(encoding))
 
 
 def _queries(args: argparse.Namespace) -> int:
@@ -215,6 +229,7 @@ def _run(args: argparse.Namespace) -> int:
                 max_per_query=50 if args.max_per_query is None else args.max_per_query,
                 max_candidates=300 if args.max_candidates is None else args.max_candidates,
                 criteria=args.criteria,
+                no_arxiv=args.no_arxiv,
             )
         else:
             pipeline = Pipeline(args.resume)
@@ -230,6 +245,9 @@ def _run(args: argparse.Namespace) -> int:
             steps = pipeline.state["steps"]
             screened = steps["screen"]
             print(f"Kept after discovery: {steps['discover']['kept']}")
+            arxiv = steps["discover"].get("arxiv", {})
+            print(f"arXiv: {arxiv.get('hits', 0)} hits, {arxiv.get('matched', 0)} matched, "
+                  f"{arxiv.get('only_kept', 0)} arXiv-only kept")
             print(f"Kept after screening: {screened['kept']}")
             print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
             print(f"Run folder: {pipeline.folder}")
@@ -311,6 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--max-per-query", type=int, metavar="N", help="Search results per query (default: 50).")
     run.add_argument("--max-candidates", type=int, metavar="N", help="Ranked candidates to keep (default: 300).")
     run.add_argument("--criteria", help="Additional inclusion criteria for screening.")
+    run.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     scope = commands.add_parser(
         "scope", help="Show or edit a run awaiting approval.",
         description="Show or edit a run awaiting approval. Numbers refer to the scope before edits.",
@@ -332,6 +351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     discovery.add_argument("--max-per-query", type=int, default=50, metavar="N")
     discovery.add_argument("--no-expand", action="store_true", help="Skip citation expansion.")
     discovery.add_argument("--no-abstracts", action="store_true", help="Skip abstract fallback lookups.")
+    discovery.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     discovery.add_argument("--top-k", type=int, default=5, help="Number of seeds for forward expansion.")
     discovery.add_argument("--max-candidates", type=int, default=300, help="Maximum ranked candidates to keep.")
     discovery.add_argument("--foundational-min", type=int, metavar="N",
@@ -364,6 +384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.approve and args.resume is None:
         run.error("--approve requires --resume")
     if args.resume is not None:
-        if any(value is not None for value in (args.setup, args.max_per_query, args.max_candidates, args.criteria)):
+        if args.no_arxiv or any(value is not None for value in (
+            args.setup, args.max_per_query, args.max_candidates, args.criteria,
+        )):
             run.error("--resume uses the saved setup, discovery options, and screening criteria")
     return _run(args)

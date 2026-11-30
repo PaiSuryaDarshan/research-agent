@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from research_agent import pipeline
+from research_agent.agents.research.models import DiscoveryStats
 from research_agent.cli import main
 from research_agent.llm.lmstudio import LMStudioError
 
@@ -31,7 +32,9 @@ def stages(tmp_path, monkeypatch):
     actions = SimpleNamespace(
         generate=Mock(return_value=plan),
         confirm_scope=Mock(return_value=True),
-        discover=Mock(return_value=([], SimpleNamespace(kept=8))),
+        discover=Mock(return_value=([], DiscoveryStats(
+            per_query_hits={}, total_before_dedup=0, total_after_dedup=0, api_calls=0, kept=8,
+        ))),
         save_run=Mock(side_effect=save_run),
         screen_run=Mock(return_value={"kept": 5, "total_tokens": 1200, "minutes_taken": 1.25}),
     )
@@ -85,15 +88,25 @@ def test_resume_with_approval_finishes_and_reuses_options(stages, capsys):
     stages.generate.assert_called_once_with("Capture")
     stages.discover.assert_called_once_with(
         "Capture", ["carbon capture sorbents"], 12, max_candidates=9, feedback_anchor="carbon capture",
+        sources=("openalex", "arxiv"),
     )
     assert stages.save_run.call_args.kwargs["runs_dir"] == folder
     assert state["steps"]["discover"]["paths"]["discovery"] == "discovery"
     stages.screen_run.assert_called_once_with(folder / "discovery", "fake client", criteria="Lab studies")
     output = capsys.readouterr().out
     assert "Kept after discovery: 8" in output
+    assert "arXiv: 0 hits, 0 matched, 0 arXiv-only kept" in output
     assert "Kept after screening: 5" in output
     assert "Screening tokens: 1200 | Minutes: 1.25" in output
     assert f"Run folder: {folder}" in output
+
+
+def test_run_persists_no_arxiv_through_resume(stages):
+    assert main(["run", "Capture", "--no-arxiv"]) == 0
+    folder = run_folder()
+    assert read_state(folder)["options"]["no_arxiv"] is True
+    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert stages.discover.call_args.kwargs["sources"] == ("openalex",)
 
 
 def test_resume_skips_done_steps(stages):

@@ -125,7 +125,7 @@ def test_discover_selects_query_source(tmp_path: Path, monkeypatch, manual: bool
         return model_response(SUGGESTIONS)
 
     monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
-    args = ["discover", TOPIC, "--no-expand", "--no-abstracts"]
+    args = ["discover", TOPIC, "--no-expand", "--no-abstracts", "--no-arxiv"]
     if manual:
         args += ["--query", "manually supplied search"]
     assert main(args) == 0

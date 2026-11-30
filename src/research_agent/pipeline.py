@@ -12,6 +12,7 @@ from unicodedata import normalize
 import httpx
 
 from .agents.research.discovery import discover, save_run
+from .agents.research.models import DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexError
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
@@ -146,13 +147,18 @@ def _discover(folder: Path, state: dict) -> dict:
         topic, queries, options["max_per_query"],
         max_candidates=options["max_candidates"],
         feedback_anchor=None if scope.get("query_source") == "fallback" else scope["anchor"],
+        sources=("openalex",) if options.get("no_arxiv", False) else DEFAULT_SOURCES,
     )
     discovery_folder = save_run(
         topic, queries, options["max_per_query"], candidates, stats,
         runs_dir=folder, questions=scope["questions"], query_source="auto",
         anchor=scope["anchor"], query_details=scope["query_details"],
     )
-    return {"paths": {"discovery": str(discovery_folder.relative_to(folder))}, "kept": stats.kept}
+    return {
+        "paths": {"discovery": str(discovery_folder.relative_to(folder))}, "kept": stats.kept,
+        "arxiv": {"hits": sum(stats.arxiv_hits.values()), "matched": stats.arxiv_matched,
+                  "only_kept": stats.arxiv_only_kept},
+    }
 
 
 def _screen(folder: Path, state: dict) -> dict:
@@ -191,6 +197,7 @@ class Pipeline:
     def create(
         cls, topic: str, setup: str = "local", *, max_per_query: int = 50,
         max_candidates: int = 300, criteria: str | None = None,
+        no_arxiv: bool = False,
     ) -> "Pipeline":
         ascii_topic = normalize("NFKD", topic).encode("ascii", "ignore").decode()
         slug = re.sub(r"[^a-z0-9]+", "-", ascii_topic.lower()).strip("-")[:80].rstrip("-") or "topic"
@@ -203,6 +210,7 @@ class Pipeline:
             "step_order": [name for name, _ in STEPS],
             "options": {
                 "max_per_query": max_per_query, "max_candidates": max_candidates, "criteria": criteria,
+                "no_arxiv": no_arxiv,
             },
             "steps": {
                 name: {

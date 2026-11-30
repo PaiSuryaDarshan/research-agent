@@ -1,7 +1,9 @@
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from os import getenv
 from pathlib import Path
@@ -13,13 +15,19 @@ import httpx
 from dotenv import dotenv_values
 
 from .abstracts import AbstractLookup
+from .arxiv import ArxivClient, ArxivHit
 from .dedup import deduplicate
 from .expansion import backward, forward
 from .feedback import feedback_queries
-from .models import AbstractSource, Candidate, DiscoveryStats, FoundationalPaper, normalize_doi, work_id
-from .openalex import OpenAlexClient, is_work_id, openalex_key
+from .models import (
+    DEFAULT_SOURCES, AbstractSource, Candidate, DiscoveryStats, FoundationalPaper,
+    SearchSource, normalize_doi, work_id,
+)
+from .openalex import OpenAlexClient, OpenAlexError, is_work_id, openalex_key
 from .queries import QueryDetail
 from .ranking import RANKING_WEIGHTS, cut_candidates, rank_candidates
+
+logger = logging.getLogger(__name__)
 
 
 def discover(
@@ -36,6 +44,9 @@ def discover(
     exclude: Sequence[str] = (),
     foundational_min: int | None = None,
     feedback_anchor: str | None = None,
+    sources: Sequence[SearchSource] = DEFAULT_SOURCES,
+    arxiv_client: ArxivClient | None = None,
+    new_preprint_slots: int = 15,
 ) -> tuple[list[Candidate], DiscoveryStats]:
     queries = list(queries) or [topic]
     if max_per_query < 1:
@@ -44,6 +55,10 @@ def discover(
         raise ValueError("top_k must be non-negative.")
     if max_candidates < 1:
         raise ValueError("max_candidates must be at least 1.")
+    if new_preprint_slots < 0:
+        raise ValueError("new_preprint_slots must be non-negative.")
+    if not sources or set(sources) - set(DEFAULT_SOURCES):
+        raise ValueError("sources must contain openalex, arxiv, or both.")
     if foundational_min is not None and foundational_min < 1:
         raise ValueError("--foundational-min must be at least 1.")
     excluded_ids: set[str] = set()
@@ -56,20 +71,28 @@ def discover(
             dois.add(doi)
         else:
             raise ValueError("--exclude requires a DOI or an OpenAlex work ID such as W123.")
-    options = (topic, queries, max_per_query, expand, top_k, max_candidates, excluded_ids, dois,
-               foundational_min, feedback_anchor)
     settings = dotenv_values(Path(".env"), interpolate=False)
     s2_key = (settings.get("SEMANTIC_SCHOLAR_API_KEY") or "").strip()
-    if client is None:
-        key = openalex_key(settings)
-        with httpx.Client(timeout=30.0) as http:
-            ranked, stats = _collect(OpenAlexClient(http, key), *options)
-    else:
-        ranked, stats = _collect(client, *options)
+    with ExitStack() as stack:
+        if client is None and ("openalex" in sources or getenv("OPENALEX_API_KEY") or settings.get("OPENALEX_API_KEY")):
+            key = openalex_key(settings)
+            http = stack.enter_context(httpx.Client(timeout=30.0))
+            client = OpenAlexClient(http, key)
+        if "arxiv" not in sources:
+            arxiv_client = None
+        elif arxiv_client is None:
+            http = stack.enter_context(httpx.Client(timeout=15.0, headers={"User-Agent": "research-agent/0.1"}))
+            arxiv_client = ArxivClient(http)
+        ranked, stats = _collect(
+            client, topic, queries, max_per_query, expand, top_k, max_candidates, excluded_ids, dois,
+            foundational_min, feedback_anchor, "openalex" in sources, arxiv_client, new_preprint_slots,
+        )
 
     stats.s2_key_found = bool(s2_key)
     stats.abstracts_before = sum(bool(candidate.abstract) for candidate in ranked)
     stats.calls_per_api = {"openalex": stats.api_calls, "semantic_scholar": 0, "crossref": 0}
+    if arxiv_client is not None:
+        stats.calls_per_api["arxiv"] = stats.arxiv_calls
     if fill_abstracts and any(candidate.doi and not candidate.abstract for candidate in ranked):
         if abstract_lookup is None:
             with httpx.Client(timeout=15.0, headers={"User-Agent": "research-agent/0.1"}) as http:
@@ -119,8 +142,54 @@ def _search_queries(
     return search_results
 
 
+def _map_preprints(
+    hits: Sequence[tuple[str, ArxivHit]], client: OpenAlexClient | None,
+    excluded_ids: set[str], excluded_dois: set[str],
+) -> tuple[list[Candidate], int, int]:
+    dois = list(dict.fromkeys(doi for _, hit in hits for doi in (hit.doi, hit.journal_doi) if doi))
+    by_doi: dict[str, Candidate] = {}
+    failures = 0
+    if client is not None:
+        for start in range(0, len(dois), 50):
+            try:
+                works = client.lookup_dois(dois[start:start + 50])
+            except OpenAlexError as error:
+                logger.warning("OpenAlex arXiv mapping failed (%s); retaining unmapped preprints.", error)
+                failures += 1
+                continue
+            for work in sorted(works, key=lambda work: -work.cited_by_count):
+                if work.doi:
+                    by_doi.setdefault(work.doi, work)
+
+    candidates = []
+    matched = 0
+    for query, hit in hits:
+        matches = [by_doi[doi] for doi in dict.fromkeys((hit.journal_doi, hit.doi)) if doi in by_doi]
+        if {hit.doi, hit.journal_doi} & excluded_dois or any(
+            work_id(work.openalex_id) in excluded_ids for work in matches
+        ):
+            continue
+        preprint = Candidate(
+            openalex_id=f"arxiv:{hit.id}", doi=hit.doi, title=hit.title, authors=hit.authors,
+            year=hit.year, type="preprint", venue="arXiv", cited_by_count=0, abstract=hit.abstract,
+            abstract_source="arxiv" if hit.abstract else "none", referenced_works=[], source="arxiv",
+            found_by=[query], via=[f"search:{query}", f"arxiv:{hit.id}"],
+            preprint_ids=[hit.id], merged_ids=[hit.journal_doi] if hit.journal_doi else [],
+            primary_category=hit.primary_category, arxiv_published=hit.published,
+        )
+        if matches:
+            # Include both DOI matches so the published record keeps the preprint's citation links.
+            merged, _ = deduplicate([preprint, *(
+                work.model_copy(update={"via": [f"search:{query}"]}) for work in matches
+            )])
+            preprint, = merged
+            matched += 1
+        candidates.append(preprint)
+    return candidates, matched, failures
+
+
 def _collect(
-    client: OpenAlexClient,
+    client: OpenAlexClient | None,
     topic: str,
     queries: Sequence[str],
     max_per_query: int,
@@ -131,23 +200,42 @@ def _collect(
     dois: set[str],
     foundational_min: int | None,
     feedback_anchor: str | None,
+    search_openalex: bool,
+    arxiv: ArxivClient | None,
+    new_preprint_slots: int,
 ) -> tuple[list[Candidate], DiscoveryStats]:
     hits: dict[str, int] = {}
-    initial_calls = client.api_calls
-    excluded_dois = {doi: client.resolve_doi(doi) for doi in sorted(dois)}
+    initial_calls = client.api_calls if client else 0
+    initial_arxiv_calls = arxiv.calls if arxiv else 0
+    initial_arxiv_failures = arxiv.failures if arxiv else 0
+    excluded_dois = {doi: client.resolve_doi(doi) for doi in sorted(dois)} if client else {}
     excluded_ids = excluded_ids.union(excluded_dois.values())
-    search_results = _search_queries(client, queries, max_per_query, excluded_ids, dois, hits)
+    search_results = (
+        _search_queries(client, queries, max_per_query, excluded_ids, dois, hits)
+        if client and search_openalex else []
+    )
     feedback = feedback_queries(search_results, queries, feedback_anchor) if feedback_anchor else []
     extra_queries = [item.query for item in feedback]
-    search_results.extend(_search_queries(client, extra_queries, max_per_query, excluded_ids, dois, hits))
+    if client and search_openalex:
+        search_results.extend(_search_queries(client, extra_queries, max_per_query, excluded_ids, dois, hits))
+    arxiv_hits: dict[str, int] = {}
+    preprints = []
+    if arxiv is not None:
+        for query in [*queries, *extra_queries]:
+            results = arxiv.search(query, max_per_query)
+            arxiv_hits[query] = arxiv_hits.get(query, 0) + len(results)
+            preprints.extend((query, hit) for hit in results if not {hit.doi, hit.journal_doi} & dois)
+    arxiv_results, arxiv_matched, mapping_failures = _map_preprints(preprints, client, excluded_ids, dois)
+    search_results.extend(arxiv_results)
+    graph_seeds = [work for work in search_results if work.source == "openalex"]
 
     if foundational_min is None:
         # Integer ceiling of six percent of eligible, pre-deduplication search hits.
-        foundational_min = max(3, (6 * len(search_results) + 99) // 100)
+        foundational_min = max(3, (6 * len(graph_seeds) + 99) // 100)
     today = datetime.now(UTC).date()
-    references = backward(search_results, client, excluded_ids=excluded_ids) if expand else []
-    if expand:
-        seeds, _ = deduplicate(search_results)
+    references = backward(graph_seeds, client, excluded_ids=excluded_ids) if expand and client else []
+    if expand and client:
+        seeds, _ = deduplicate(graph_seeds)
         citers = forward(seeds, client, top_k, today=today)
     else:
         citers = []
@@ -160,7 +248,10 @@ def _collect(
         candidates, topic, [*queries, *extra_queries], today.year,
         max_candidates=None, foundational_min=foundational_min,
     )
-    ranked = [work.model_copy() for work in cut_candidates(pool, max_candidates)]
+    kept = cut_candidates(pool, max_candidates, new_preprint_slots=new_preprint_slots, today=today)
+    reserved = {work.rank: work for work in kept if work.selection_reason == "new_preprint"}
+    pool = [reserved.get(work.rank, work) for work in pool]
+    ranked = [work.model_copy() for work in kept]
     foundational = sorted(
         (work for work in pool if work.foundational), key=lambda work: -work.foundational_count
     )
@@ -169,7 +260,14 @@ def _collect(
         total_before_dedup=len(search_results) + len(references) + len(citers),
         total_after_dedup=len(candidates),
         duplicates_merged=duplicates_merged,
-        api_calls=client.api_calls - initial_calls,
+        api_calls=client.api_calls - initial_calls if client else 0,
+        arxiv_hits=arxiv_hits,
+        arxiv_matched=arxiv_matched,
+        arxiv_only_kept=sum(work.source == "arxiv" for work in kept),
+        new_preprint_slots_used=len(reserved),
+        arxiv_calls=arxiv.calls - initial_arxiv_calls if arxiv else 0,
+        arxiv_failures=arxiv.failures - initial_arxiv_failures if arxiv else 0,
+        arxiv_mapping_failures=mapping_failures,
         backward_added=routes["ref_of"],
         forward_added=routes["cites"],
         kept=len(ranked),
@@ -182,7 +280,9 @@ def _collect(
         ],
         excluded_ids=sorted(excluded_ids),
         excluded_dois=excluded_dois,
-        search_work_ids=list(dict.fromkeys(work_id(work.openalex_id) for work in search_results)),
+        search_work_ids=list(dict.fromkeys(
+            work_id(id_) for work in graph_seeds for id_ in [work.openalex_id, *work.merged_ids] if is_work_id(id_)
+        )),
         all_candidates=pool,
         feedback_queries=feedback,
     )

@@ -142,7 +142,7 @@ def test_discover_excludes_search_seed_and_expansion_results(tmp_path: Path, mon
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: http)
     exclusions = ["--exclude", "https://doi.org/10.1/REVIEW", "--exclude", "10.1/review"] if by_doi else ["--exclude", "w42"]
     assert main(["discover", "topic", "--query", "topic", *exclusions, "--exclude", "W50",
-                 "--max-candidates", "2", "--no-abstracts"]) == 0
+                 "--max-candidates", "2", "--no-abstracts", "--no-arxiv"]) == 0
     assert requests == (["/works/doi:10.1/review"] if by_doi else []) + ["/works"] * 4
     assert filters == ["openalex_id:W8", "cites:W1", "cites:W2"]
     folder, = Path("data/runs").iterdir()

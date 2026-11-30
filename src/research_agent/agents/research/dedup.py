@@ -56,9 +56,12 @@ def search_references(work: Candidate) -> list[str]:
     return work.referenced_works if any(tag.startswith("search:") for tag in work.via) else []
 
 
-def _preference(work: Candidate) -> tuple[bool, int, bool]:
+def _preference(work: Candidate) -> tuple[bool, bool, int, bool]:
     doi = normalize_doi(work.doi)
-    return bool(doi and not doi.startswith("10.48550/arxiv.")), work.cited_by_count, bool(work.abstract)
+    return (
+        work.source == "openalex", bool(doi and not doi.startswith("10.48550/arxiv.")),
+        work.cited_by_count, bool(work.abstract),
+    )
 
 
 def _merge(works: list[Candidate]) -> Candidate:
@@ -84,6 +87,8 @@ def _merge(works: list[Candidate]) -> Candidate:
             search_referenced_works=list(dict.fromkeys(ref for work in works for ref in search_references(work))),
             abstract=abstract.abstract,
             abstract_source=abstract.abstract_source,
+            primary_category=next((work.primary_category for work in works if work.primary_category), None),
+            arxiv_published=next((work.arxiv_published for work in works if work.arxiv_published), None),
         )
     return best.model_copy(update=updates)
 
