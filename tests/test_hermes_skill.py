@@ -1,5 +1,7 @@
+import ast
 import importlib.util
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -51,3 +53,20 @@ def test_hermes_skill_requires_running_the_pipeline_first():
     skill = SKILL_PATH.read_text(encoding="utf-8")
     assert not re.search(r"(?im)^#{1,6}\s+Prerequisites\b", skill)
     assert "Never switch to arxiv" in skill
+
+
+def test_hermes_skill_leaves_approval_to_the_user():
+    skill = SKILL_PATH.read_text(encoding="utf-8")
+    approval_line = (
+        'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
+        'research-agent.exe run --resume "<run folder>" --approve'
+    )
+    assert f"   ```powershell\n   {approval_line}\n   ```" in skill
+    assert "Never edit state.json" in skill
+
+    for example in re.findall(r"```python\n(.*?)\n\s*```", skill, flags=re.S):
+        tree = ast.parse(textwrap.dedent(example))
+        for call in ast.walk(tree):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "terminal":
+                command, = (arg.value for arg in call.keywords if arg.arg == "command")
+                assert "--approve" not in ast.literal_eval(command)
