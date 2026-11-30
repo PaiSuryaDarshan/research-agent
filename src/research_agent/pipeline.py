@@ -1,6 +1,9 @@
+import ctypes
 import json
 import re
+import sys
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unicodedata import normalize
@@ -9,7 +12,7 @@ import httpx
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexError
-from .agents.research.queries import QueryDetail, QueryPlan, generate
+from .agents.research.queries import QueryPlan, generate
 from .agents.research.screening import screen_run
 from .llm.lmstudio import LMStudioError, local_client
 
@@ -23,6 +26,49 @@ class PipelineError(Exception):
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def confirm_scope(scope: dict) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return _show_scope_dialog(scope)
+    except Exception:
+        return False
+
+
+def _show_scope_dialog(scope: dict) -> bool:
+    # A noninteractive window station cannot show a dialog the user can click.
+    user32 = ctypes.windll.user32
+    get_station = user32.GetProcessWindowStation
+    get_station.restype = ctypes.c_void_p
+    station = ctypes.c_void_p(get_station())
+    flags = (ctypes.c_uint32 * 3)()  # USEROBJECTFLAGS: two BOOLs and a DWORD.
+    needed = ctypes.c_uint32()
+    uoi_flags, wsf_visible = 1, 1
+    if not user32.GetUserObjectInformationW(
+        station, uoi_flags, ctypes.byref(flags), ctypes.sizeof(flags), ctypes.byref(needed),
+    ) or not flags[2] & wsf_visible:
+        return False
+
+    def shortened(text: str, limit: int) -> str:
+        text = " ".join(text.split())
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    lines = [
+        f"Topic: {shortened(scope['topic'], 200)}",
+        f"Anchor: {shortened(scope['anchor'] or 'unavailable', 120)}",
+    ]
+    for heading, key in (("Research questions", "questions"), ("Search queries", "queries")):
+        lines.extend(("", heading))
+        lines.extend(f"{i}. {shortened(item, 110)}" for i, item in enumerate(scope[key][:10], 1))
+        if len(scope[key]) > 10:
+            lines.append(f"… and {len(scope[key]) - 10} more")
+    mb_okcancel, mb_iconquestion, mb_topmost, mb_setforeground = 0x1, 0x20, 0x40000, 0x10000
+    return user32.MessageBoxW(
+        None, "\n".join(lines), "research-agent: approve scope?",
+        mb_okcancel | mb_iconquestion | mb_topmost | mb_setforeground,
+    ) == 1  # IDOK
 
 
 def _read_json(path: Path) -> dict:
@@ -49,16 +95,18 @@ def _approve_scope(folder: Path, state: dict) -> dict:
     return {}
 
 
+def _scope_digest(topic: str, scope: QueryPlan) -> str:
+    reviewed = [topic, scope["anchor"], scope["questions"], scope["queries"]]
+    return sha256(json.dumps(reviewed).encode("utf-8")).hexdigest()
+
+
 def _discover(folder: Path, state: dict) -> dict:
     scope: QueryPlan = _read_json(folder / "scope.json")
     topic = state["topic"]
+    if _scope_digest(topic, scope) != state.get("approved_scope_digest"):
+        raise PipelineError("scope.json changed after approval. Resume with --approve to review it again.")
     options = state["options"]
     queries = scope["queries"]
-    original_details = {detail["query"]: detail for detail in scope["query_details"]}
-    query_details: list[QueryDetail] = [
-        original_details.get(query, {"query": query, "branch": "edited", "anchor_appended": False})
-        for query in queries
-    ]
     candidates, stats = discover(
         topic, queries, options["max_per_query"],
         max_candidates=options["max_candidates"], feedback_anchor=scope["anchor"],
@@ -66,7 +114,7 @@ def _discover(folder: Path, state: dict) -> dict:
     discovery_folder = save_run(
         topic, queries, options["max_per_query"], candidates, stats,
         runs_dir=folder, questions=scope["questions"], query_source="auto",
-        anchor=scope["anchor"], query_details=query_details,
+        anchor=scope["anchor"], query_details=scope["query_details"],
     )
     return {"paths": {"discovery": str(discovery_folder.relative_to(folder))}, "kept": stats.kept}
 
@@ -131,23 +179,76 @@ class Pipeline:
         return cls(folder)
 
     def read_scope(self) -> QueryPlan:
-        return _read_json(self.folder / "scope.json")
+        path = self.folder / "scope.json"
+        try:
+            scope = _read_json(path)
+        except (OSError, ValueError) as error:
+            raise PipelineError(f"Cannot read scope.json: {error}") from error
+        if not isinstance(scope, dict):
+            raise PipelineError("Invalid scope.json: expected a JSON object.")
+        if "anchor" not in scope or not isinstance(scope["anchor"], (str, type(None))):
+            raise PipelineError("Invalid scope.json: anchor must be a string or null.")
+        questions = scope.get("questions")
+        if not isinstance(questions, list) or any(not isinstance(item, str) for item in questions):
+            raise PipelineError("Invalid scope.json: questions must be a list of strings.")
+        queries = scope.get("queries")
+        if not isinstance(queries, list) or not 1 <= len(queries) <= 10 or any(
+            not isinstance(item, str) or not item.strip() for item in queries
+        ):
+            raise PipelineError("Invalid scope.json: queries must contain 1 to 10 non-empty strings.")
+        details = scope.get("query_details")
+        if not isinstance(details, list) or len(details) != len(queries) or any(
+            not isinstance(detail, dict) or detail.get("query") != query
+            or not isinstance(detail.get("branch"), str)
+            or not isinstance(detail.get("anchor_appended"), bool)
+            for query, detail in zip(queries, details)
+        ):
+            scope["query_details"] = [
+                {"query": query, "branch": "manual", "anchor_appended": False} for query in queries
+            ]
+            _write_json(path, scope)
+        return scope
 
     def _save(self) -> None:
         self.state["updated_at"] = _now()
         _write_json(self.folder / "state.json", self.state)
 
     def run(self, *, approve: bool = False) -> str:
+        steps = self.state["steps"]
+        # A failed query generation may have no scope yet. It must be able to retry.
+        scope = None
+        if steps["queries"]["status"] == "done" or (self.folder / "scope.json").exists():
+            scope = self.read_scope()
+        # Completed runs are historical. Incomplete runs must have pop-up approval.
+        if self.state["status"] != "done" and steps["approve_scope"]["status"] == "done":
+            has_popup = self.state.get("approval", {}).get("method") == "popup"
+            scope_changed = steps["discover"]["status"] != "done" and (
+                scope is None or self.state.get("approved_scope_digest") != _scope_digest(self.state["topic"], scope)
+            )
+            if not has_popup or scope_changed:
+                steps["approve_scope"].update(status="pending", attempts=0)
+                self.state.pop("approval", None)
+                self.state.pop("approved_scope_digest", None)
         for name, action in STEPS:
-            step = self.state["steps"][name]
+            step = steps[name]
             if step["status"] == "done":
                 continue
             if step["status"] == "failed":
                 step.update(status="pending", attempts=0, error=None, started_at=None, finished_at=None)
-            if name == "approve_scope" and not approve:
+            if name == "approve_scope":
                 self.state["status"] = "awaiting_approval"
                 self._save()
-                return self.state["status"]
+                if not approve:
+                    return "awaiting_approval"
+                scope = self.read_scope()
+                try:
+                    approved = confirm_scope({**scope, "topic": self.state["topic"]})
+                except Exception:
+                    approved = False
+                if not approved:
+                    return "approval_declined"
+                self.state["approval"] = {"method": "popup", "at": _now()}
+                self.state["approved_scope_digest"] = _scope_digest(self.state["topic"], scope)
             if step["attempts"] >= MAX_ATTEMPTS:
                 self.state["status"] = step["status"] = "failed"
                 step["error"] = step["error"] or "Attempt limit reached before completion."

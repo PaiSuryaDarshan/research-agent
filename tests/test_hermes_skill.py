@@ -55,18 +55,24 @@ def test_hermes_skill_requires_running_the_pipeline_first():
     assert "Never switch to arxiv" in skill
 
 
-def test_hermes_skill_leaves_approval_to_the_user():
+def test_hermes_skill_opens_popup_and_never_edits_files():
     skill = SKILL_PATH.read_text(encoding="utf-8")
-    approval_line = (
-        'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
-        'research-agent.exe run --resume "<run folder>" --approve'
-    )
-    assert f"   ```powershell\n   {approval_line}\n   ```" in skill
-    assert "Never edit state.json" in skill
+    assert "Approval happens only in the pop-up" in skill
+    assert "Never create, edit or delete any file, including scope.json and state.json." in skill
+    assert "edit only the" not in skill
+    assert "json.tool" not in skill
+    assert "--yes" not in skill
 
+    approval_commands = []
     for example in re.findall(r"```python\n(.*?)\n\s*```", skill, flags=re.S):
         tree = ast.parse(textwrap.dedent(example))
         for call in ast.walk(tree):
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "terminal":
-                command, = (arg.value for arg in call.keywords if arg.arg == "command")
-                assert "--approve" not in ast.literal_eval(command)
+                args = {arg.arg: ast.literal_eval(arg.value) for arg in call.keywords}
+                if "--approve" in args["command"]:
+                    assert args["background"] is True
+                    approval_commands.append(args["command"])
+    assert approval_commands == [
+        'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
+        'research-agent.exe run --resume "<run folder>" --approve'
+    ]

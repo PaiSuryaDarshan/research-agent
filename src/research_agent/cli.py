@@ -140,7 +140,10 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pipeline = Pipeline(args.resume)
-        status = pipeline.run(approve=args.approve or args.yes)
+        status = pipeline.run(approve=args.approve)
+        if status == "approval_declined":
+            print("Scope not approved (pop-up cancelled or unavailable).")
+            return 3
         if status == "awaiting_approval":
             _print_scope(pipeline.read_scope())
             print(f"Run folder: {pipeline.folder}")
@@ -225,9 +228,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("topic", nargs="?", help="Topic for a new run.")
     source.add_argument("--resume", type=Path, metavar="FOLDER", help="Continue a saved run with its original options.")
-    approval = run.add_mutually_exclusive_group()
-    approval.add_argument("--approve", action="store_true", help="Approve the saved scope when resuming.")
-    approval.add_argument("--yes", action="store_true", help="Approve the generated scope automatically on a new run.")
+    run.add_argument("--approve", action="store_true", help="Open the Windows scope approval pop-up when resuming.")
     run.add_argument(
         "--setup",
         choices=("premium", "optimized", "budget", "local"),
@@ -270,8 +271,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.approve and args.resume is None:
         run.error("--approve requires --resume")
     if args.resume is not None:
-        if args.yes:
-            run.error("--yes is for new runs. Use --approve with --resume.")
         if any(value is not None for value in (args.setup, args.max_per_query, args.max_candidates, args.criteria)):
             run.error("--resume uses the saved setup, discovery options, and screening criteria")
     return _run(args)

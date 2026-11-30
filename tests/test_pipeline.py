@@ -30,6 +30,7 @@ def stages(tmp_path, monkeypatch):
 
     actions = SimpleNamespace(
         generate=Mock(return_value=plan),
+        confirm_scope=Mock(return_value=True),
         discover=Mock(return_value=([], SimpleNamespace(kept=8))),
         save_run=Mock(side_effect=save_run),
         screen_run=Mock(return_value={"kept": 5, "total_tokens": 1200, "minutes_taken": 1.25}),
@@ -57,6 +58,7 @@ def test_new_run_pauses_at_approval(stages, capsys):
     assert state["step_order"] == ["queries", "approve_scope", "discover", "screen"]
     assert state["steps"]["queries"]["status"] == "done"
     assert state["steps"]["approve_scope"]["attempts"] == 0
+    stages.confirm_scope.assert_not_called()
     assert (folder / "scope.json").is_file()
     stages.discover.assert_not_called()
     output = capsys.readouterr().out
@@ -76,6 +78,9 @@ def test_resume_with_approval_finishes_and_reuses_options(stages, capsys):
     assert main(["run", "--resume", str(folder), "--approve"]) == 0
     state = read_state(folder)
     assert state["status"] == "done"
+    assert state["approval"]["method"] == "popup"
+    assert state["approval"]["at"].endswith("+00:00")
+    assert stages.confirm_scope.call_args.args[0] == {**stages.generate.return_value, "topic": "Capture"}
     assert all(step["status"] == "done" and step["attempts"] == 1 for step in state["steps"].values())
     stages.generate.assert_called_once_with("Capture")
     stages.discover.assert_called_once_with(
@@ -105,9 +110,10 @@ def test_resume_skips_done_steps(stages):
 
 def test_resume_after_interrupted_screen_reuses_discovery(stages):
     stages.screen_run.side_effect = [KeyboardInterrupt, stages.screen_run.return_value]
-    with pytest.raises(KeyboardInterrupt):
-        main(["run", "Capture", "--yes"])
+    assert main(["run", "Capture"]) == 0
     folder = run_folder()
+    with pytest.raises(KeyboardInterrupt):
+        main(["run", "--resume", str(folder), "--approve"])
     assert main(["run", "--resume", str(folder)]) == 0
     state = read_state(folder)
     assert state["steps"]["screen"]["attempts"] == 2
@@ -123,12 +129,15 @@ def test_resume_uses_edited_scope(stages):
     scope_path = folder / "scope.json"
     scope = json.loads(scope_path.read_text(encoding="utf-8"))
     scope.update(anchor="direct air capture", queries=["solid sorbents"], questions=["What degrades?"])
+    del scope["query_details"]
     scope_path.write_text(json.dumps(scope), encoding="utf-8")
     assert main(["run", "--resume", str(folder), "--approve"]) == 0
     assert stages.discover.call_args.args[1] == ["solid sorbents"]
     assert stages.discover.call_args.kwargs["feedback_anchor"] == "direct air capture"
     assert stages.save_run.call_args.kwargs["questions"] == ["What degrades?"]
-    assert stages.save_run.call_args.kwargs["query_details"][0]["query"] == "solid sorbents"
+    expected_details = [{"query": "solid sorbents", "branch": "manual", "anchor_appended": False}]
+    assert stages.save_run.call_args.kwargs["query_details"] == expected_details
+    assert json.loads(scope_path.read_text(encoding="utf-8"))["query_details"] == expected_details
 
 
 def test_retry_succeeds_on_second_attempt(stages):
@@ -141,8 +150,9 @@ def test_retry_succeeds_on_second_attempt(stages):
 @pytest.mark.parametrize("legacy_checkpoint", [False, True])
 def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkpoint):
     stages.discover.side_effect = pipeline.OpenAlexError("OpenAlex unavailable")
-    assert main(["run", "Capture", "--yes"]) == 2
+    assert main(["run", "Capture"]) == 0
     folder = run_folder()
+    assert main(["run", "--resume", str(folder), "--approve"]) == 2
     state = read_state(folder)
     step = state["steps"]["discover"]
     assert state["status"] == "failed"
@@ -171,11 +181,74 @@ def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkp
     stages.screen_run.assert_called_once()
 
 
-def test_yes_finishes_without_pause(stages, capsys):
-    assert main(["run", "Capture", "--yes", "--setup", "budget"]) == 0
-    state = read_state(run_folder())
-    assert state["setup"] == "budget"
-    assert state["status"] == "done"
-    assert state["steps"]["approve_scope"]["status"] == "done"
-    assert "Approve with:" not in capsys.readouterr().out
-    stages.screen_run.assert_called_once()
+@pytest.mark.parametrize("failure", [None, RuntimeError("No desktop")])
+def test_popup_decline_leaves_run_awaiting_approval(stages, capsys, failure):
+    stages.confirm_scope.return_value = False
+    stages.confirm_scope.side_effect = failure
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    assert main(["run", "--resume", str(folder), "--approve"]) == 3
+    assert "Scope not approved (pop-up cancelled or unavailable)." in capsys.readouterr().out
+    state = read_state(folder)
+    assert state["status"] == "awaiting_approval"
+    assert "approval" not in state
+    stages.discover.assert_not_called()
+
+
+def test_scope_changed_during_popup_requires_new_approval(stages):
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+
+    def change_scope(_scope):
+        path = folder / "scope.json"
+        edited = json.loads(path.read_text(encoding="utf-8"))
+        edited["queries"] = ["different query"]
+        path.write_text(json.dumps(edited), encoding="utf-8")
+        return True
+
+    stages.confirm_scope.side_effect = change_scope
+    assert main(["run", "--resume", str(folder), "--approve"]) == 2
+    stages.discover.assert_not_called()
+    assert main(["run", "--resume", str(folder)]) == 0
+    assert read_state(folder)["status"] == "awaiting_approval"
+    stages.confirm_scope.side_effect = None
+    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert stages.discover.call_args.args[1] == ["different query"]
+
+
+def test_popup_unavailable_without_visible_window_station(monkeypatch):
+    user32 = SimpleNamespace(
+        GetProcessWindowStation=Mock(return_value=42),
+        GetUserObjectInformationW=Mock(return_value=1),
+        MessageBoxW=Mock(),
+    )
+    monkeypatch.setattr(pipeline.sys, "platform", "win32")
+    monkeypatch.setattr(pipeline.ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+    assert pipeline.confirm_scope({}) is False
+    user32.MessageBoxW.assert_not_called()
+
+
+@pytest.mark.parametrize(("content", "problem"), [
+    ("{", "Cannot read scope.json"),
+    ('{"anchor": 3, "questions": [], "queries": ["query"]}', "anchor"),
+    ('{"anchor": null, "questions": [3], "queries": ["query"]}', "questions"),
+    ('{"anchor": null, "questions": [], "queries": [" "]}', "queries"),
+    (json.dumps({"anchor": None, "questions": [], "queries": ["query"] * 11}), "queries"),
+])
+def test_invalid_scope_stops_resume_before_popup(stages, capsys, content, problem):
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    (folder / "scope.json").write_text(content, encoding="utf-8")
+    assert main(["run", "--resume", str(folder), "--approve"]) == 2
+    error = capsys.readouterr().err
+    assert "scope.json" in error and problem in error
+    stages.confirm_scope.assert_not_called()
+    stages.discover.assert_not_called()
+
+
+def test_yes_is_rejected(stages, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["run", "Capture", "--yes"])
+    assert error.value.code == 2
+    assert "unrecognized arguments: --yes" in capsys.readouterr().err
+    stages.generate.assert_not_called()
