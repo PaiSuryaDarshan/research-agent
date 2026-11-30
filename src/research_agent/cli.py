@@ -14,6 +14,7 @@ from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, norm
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
 from .benchmark_tools.preprints import count_preprints
+from .benchmark_tools.rank_experiment import CAPS, experiment, load_pool, optional_embeddings
 from .benchmark_tools.screening import evaluate_screening, sample_screening
 from .llm.lmstudio import LMStudioError, local_client
 from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
@@ -411,6 +412,32 @@ def _recall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rank_experiment(args: argparse.Namespace) -> int:
+    try:
+        groups = {args.folder.resolve(): list(args.reference)}
+        for folder, reference in args.compare:
+            path = _resolve_folder(Path(folder)).resolve()
+            groups.setdefault(path, []).append(reference)
+        pools = [load_pool(folder, references) for folder, references in groups.items()]
+        embeddings = None
+        if args.embedding:
+            embeddings, message = optional_embeddings(pools)
+            print(message, flush=True)
+        for result in experiment(pools, embeddings):
+            print(result["variant"])
+            for row in result["rows"]:
+                scores = " | ".join(f"@{cap}: {score:.2%} (+{added}/-{removed})"
+                                    for cap, score, (added, removed) in zip(CAPS, row["recall"], row["moves"], strict=True))
+                _print_paper_line(f"  {row['folder']} / {row['reference']}: {scores}")
+            for topic, scores in result["topics"].items():
+                _print_paper_line(f"  Mean {topic}: " + " / ".join(f"{score:.2%}" for score in scores))
+            if result["tradeoffs"]:
+                print("  Cross-topic trade-off at caps " + ", ".join(map(str, result["tradeoffs"])))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Could not compare saved ranks: {error}", "research-agent rank-experiment --help")
+    return 0
+
+
 def _screening_sample(args: argparse.Namespace) -> int:
     try:
         runs = [_resolve_folder(folder) for folder in args.runs]
@@ -509,6 +536,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     recall.add_argument("--cap", type=int, metavar="N", help="Recalculate recall offline from a saved recall baseline.")
     preprints = commands.add_parser("preprints", help="Count papers by preprint server in a saved discovery run.")
     preprints.add_argument("folder", type=Path, help="Saved discovery folder.")
+    rank_test = commands.add_parser("rank-experiment", help="Compare rankings offline using saved reference matches.")
+    rank_test.add_argument("folder", type=Path, help="Saved discovery folder.")
+    rank_test.add_argument("--reference", action="append", required=True, metavar="ID", help="Saved reference ID or DOI.")
+    rank_test.add_argument("--compare", action="append", nargs=2, default=[], metavar=("FOLDER", "ID"),
+                           help="Add another saved run and reference to the comparison. Repeat as needed.")
+    rank_test.add_argument("--embedding", action="store_true", help="Try an embedding model on the running local LM Studio server.")
     sample = commands.add_parser("screening-sample", help="Sample previously screened papers for labelling.")
     sample.add_argument("--runs", nargs="+", action="extend", default=[], type=Path, metavar="FOLDER",
                         help="Run folders (default: screened runs under data/runs).")
@@ -544,6 +577,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _recall(args)
     if args.command == "preprints":
         return _preprints(args)
+    if args.command == "rank-experiment":
+        return _rank_experiment(args)
     if args.command == "screening-sample":
         return _screening_sample(args)
     if args.command == "eval-screening":
