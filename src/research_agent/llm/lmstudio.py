@@ -49,6 +49,7 @@ class LMStudioClient:
         self.total_tokens_in = 0
         self.total_tokens_out = 0
         self.calls = 0
+        self.last_chat_responses: list[str] = []
 
     def model_info(self) -> dict[str, str | int | None] | str:
         try:
@@ -69,6 +70,7 @@ class LMStudioClient:
 
     def chat_json(self, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
         self.tokens_in = self.tokens_out = 0
+        self.last_chat_responses = []
         payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -86,6 +88,8 @@ class LMStudioClient:
                 body = response.json()
                 self._record_usage(body.get("usage"))
                 content = body["choices"][0]["message"]["content"]
+                if isinstance(content, str):
+                    self.last_chat_responses.append(content)
                 result = json.loads(THINK_BLOCK.sub("", content))
                 if isinstance(result, dict):
                     return result

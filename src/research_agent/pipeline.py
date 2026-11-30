@@ -136,9 +136,12 @@ def _trace_model(step: dict) -> Iterator[LMStudioClient]:
 
 def _queries(folder: Path, state: dict) -> dict:
     with _trace_model(state["steps"]["queries"]) as client:
-        scope = generate(state["topic"], client=client)
+        scope = generate(state["topic"], client=client, diagnostics_path=folder / "query_generation.json")
     _write_json(folder / "scope.json", scope)
-    return {"paths": {"scope": "scope.json"}}
+    result = {"paths": {"scope": "scope.json", "diagnostics": "query_generation.json"}}
+    if scope.get("query_source") == "fallback":
+        result["query_source"] = "fallback"
+    return result
 
 
 def _approve_scope(folder: Path, state: dict) -> dict:

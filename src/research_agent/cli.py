@@ -261,6 +261,8 @@ def _status(args: argparse.Namespace) -> int:
                     f"| tokens_out: {step['tokens_out']} | calls: {step['calls']}"
                 )
             lines.append(line)
+            if name == "queries" and step.get("query_source") == "fallback":
+                lines.append("  queries: fallback (see query_generation.json)")
         totals = {name: sum(step.get(name, 0) for step in steps.values())
                   for name in ("seconds", "tokens_in", "tokens_out", "calls")}
         lines.append(

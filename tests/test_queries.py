@@ -79,7 +79,36 @@ def test_generation_retries_then_warns_and_falls_back(tmp_path: Path, caplog):
         assert plan["query_source"] == "fallback"
     assert len(calls) == 2 and calls[0] == calls[1]
     assert "Using the topic alone" in caplog.text
-    assert not path.exists()
+    cached = json.loads(path.read_text(encoding="utf-8"))
+    assert cached["query_source"] == "fallback"
+    assert len(cached["attempts"]) == 2
+
+
+def test_generation_diagnostics_capture_filters_and_invalid_json(tmp_path):
+    raw = "not JSON"
+    responses = iter([
+        model_response([
+            "kinetic modelling of biomass pyrolysis", "biomass",
+            "biomass kinetics 2025", "biomass AND reaction kinetics",
+        ]),
+        *[httpx.Response(200, json={"choices": [{"message": {"content": raw}}]}) for _ in range(2)],
+    ])
+    path = tmp_path / "queries.jsonl"
+    diagnostics = tmp_path / "query_generation.json"
+    with httpx.Client(transport=httpx.MockTransport(lambda _: next(responses))) as http:
+        model = LMStudioClient(http, "http://localhost:1234", "qwen")
+        result = generate(TOPIC, client=model, cache_path=path, diagnostics_path=diagnostics)
+    assert result["query_source"] == "fallback"
+    saved = json.loads(diagnostics.read_text(encoding="utf-8"))
+    assert saved["outcome"] == "fallback"
+    first, second = saved["attempts"]
+    assert [item["reason"] for item in first["rejected"]] == [
+        "duplicate or near-duplicate", "word limit (3 to 10 after anchoring)", "year", "Boolean operator",
+    ]
+    assert json.loads(first["raw_responses"][0]) == first["response"]
+    assert second["reason"] == "invalid JSON"
+    assert second["raw_responses"] == [raw, raw]
+    assert json.loads(path.read_text(encoding="utf-8"))["attempts"] == saved["attempts"]
 
 
 def test_cached_fallback_is_skipped_even_if_other_fields_pass_validation(tmp_path: Path):

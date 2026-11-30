@@ -14,7 +14,7 @@ def local_run(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext(SimpleNamespace(
         model="fake", calls=0, total_tokens_in=0, total_tokens_out=0,
     )))
-    monkeypatch.setattr(pipeline, "generate", lambda topic, *, client: {
+    monkeypatch.setattr(pipeline, "generate", lambda topic, *, client, diagnostics_path: {
         "anchor": topic, "questions": [], "queries": [topic], "query_details": [],
     })
 

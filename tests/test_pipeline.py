@@ -278,8 +278,11 @@ def test_fallback_is_saved_and_warned_in_cli_and_popup(stages, monkeypatch, caps
     folder = run_folder()
     saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
     assert saved["query_source"] == "fallback"
+    assert stages.generate.call_args.kwargs["diagnostics_path"] == folder / "query_generation.json"
     output = capsys.readouterr().out
     assert output.index(pipeline.FALLBACK_WARNING) < output.index("Anchor:")
+    assert main(["status", str(folder)]) == 0
+    assert "queries: fallback (see query_generation.json)" in capsys.readouterr().out
 
     def visible_station(_station, _index, flags, _size, _needed):
         flags._obj[2] = 1
