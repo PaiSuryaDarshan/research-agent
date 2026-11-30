@@ -92,6 +92,7 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
         "arxiv_matched": 0,
         "arxiv_only_kept": 0,
         "new_preprint_slots_used": 0,
+        "new_preprint_slots": 15,
         "arxiv_calls": 0,
         "arxiv_failures": 0,
         "arxiv_mapping_failures": 0,

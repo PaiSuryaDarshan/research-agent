@@ -84,6 +84,7 @@ class DiscoveryStats(BaseModel):
     arxiv_matched: int = 0
     arxiv_only_kept: int = 0
     new_preprint_slots_used: int = 0
+    new_preprint_slots: int = 15
     arxiv_calls: int = 0
     arxiv_failures: int = 0
     arxiv_mapping_failures: int = 0

@@ -69,6 +69,12 @@ def test_recall_matches_id_first_and_falls_back_to_doi(tmp_path: Path, with_scre
     assert result.recall_candidates == 0.5
     assert result.recall_kept == (0.25 if with_screening else None)
     assert result.recall_pool == (0.75 if with_screening else None)
+    attribution = result.loss_attribution
+    assert attribution["found_in_candidates"]["count"] == (1 if with_screening else 2)
+    assert attribution["dropped_by_screening"]["count"] == int(with_screening)
+    assert attribution["cut_by_ranking"]["share"] == (0.25 if with_screening else 0)
+    assert attribution["not_found"]["count"] == int(with_screening)
+    assert attribution["pool_unknown"]["count"] == (0 if with_screening else 2)
     assert [row.id for row in result.cut_references] == (["W3"] if with_screening else [])
     assert [row.id for row in result.pool_missed] == (["W4"] if with_screening else [])
     assert [(row.id, row.screening_reason) for row in result.screening_dropped] == (
@@ -87,6 +93,42 @@ def test_recall_matches_id_first_and_falls_back_to_doi(tmp_path: Path, with_scre
     metadata = (tmp_path / "run.json").read_text(encoding="utf-8")
     assert json.loads(metadata)["recall"] == json.loads(metadata)["recalls"]["W42"] == result.model_dump()
     assert KEY not in csv_text + metadata
+
+
+def test_cap_recall_uses_saved_reference_matches_and_protected_papers(tmp_path, monkeypatch, capsys):
+    (tmp_path / "run.json").write_text('{"timestamp":"2026-11-30T21:00:00+00:00"}', encoding="utf-8")
+    pool = [
+        {"openalex_id": "W1", "rank": 1},
+        {"openalex_id": "W2", "rank": 400},
+        {"openalex_id": "W3", "rank": 1200, "foundational": True},
+        {"openalex_id": "W4", "rank": 1300, "source": "arxiv", "arxiv_published": "2026-01-01"},
+    ]
+    write_rows(tmp_path / "all_candidates.jsonl", pool)
+    write_rows(tmp_path / "candidates.jsonl", [pool[0], *pool[2:]])
+
+    def handler(request):
+        if request.url.path == "/works/W42":
+            return httpx.Response(200, json=api_work(
+                "W42", doi="10.1/review", referenced_works=["W1", "W2", "W3", "W4", "W5"],
+            ))
+        return httpx.Response(200, json={"results": []})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        result, _ = measure_recall(tmp_path, "W42", OpenAlexClient(http, KEY))
+    assert result.loss_attribution["cut_by_ranking"] == {"count": 1, "share": 0.2}
+    assert result.loss_attribution["not_found"] == {"count": 1, "share": 0.2}
+
+    def forbid_http(**kwargs):
+        pytest.fail("Offline cap recall must not create an HTTP client.")
+
+    monkeypatch.setattr(httpx, "Client", forbid_http)
+    assert main(["recall", str(tmp_path), "--reference", "https://doi.org/10.1/review", "--cap", "500"]) == 0
+    assert "Recall at cap 500: 80.00% (4/5)" in capsys.readouterr().out
+    summary = json.loads((tmp_path / "recall_summary.json").read_text(encoding="utf-8"))["references"]["W42"]
+    assert summary["caps"]["500"]["api_calls"] == 0
+    assert [row["stage"] for row in summary["rows"]] == [
+        "found_in_candidates", "cut_by_ranking", "found_in_candidates", "found_in_candidates", "not_found",
+    ]
 
 
 @pytest.mark.parametrize("source", ["candidates", "search"])

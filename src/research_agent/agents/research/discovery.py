@@ -265,6 +265,7 @@ def _collect(
         arxiv_matched=arxiv_matched,
         arxiv_only_kept=sum(work.source == "arxiv" for work in kept),
         new_preprint_slots_used=len(reserved),
+        new_preprint_slots=new_preprint_slots,
         arxiv_calls=arxiv.calls - initial_arxiv_calls if arxiv else 0,
         arxiv_failures=arxiv.failures - initial_arxiv_failures if arxiv else 0,
         arxiv_mapping_failures=mapping_failures,

@@ -12,7 +12,7 @@ from .agents.research.models import DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
-from .benchmark_tools.recall import measure_recall
+from .benchmark_tools.recall import cap_recall, measure_recall
 from .llm.lmstudio import LMStudioError, local_client
 from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
 
@@ -327,19 +327,36 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _recall(args: argparse.Namespace) -> int:
+    reference_flag = f" --reference {_quote(args.reference)}"
+    retry = _folder_command("recall", args.folder, flags=reference_flag)
+    if args.cap is not None:
+        try:
+            estimate = cap_recall(args.folder, args.reference, args.cap)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return _error(f"Could not calculate offline cap recall: {error}", retry)
+        value = estimate["recall_candidates"]
+        print(f"Recall at cap {args.cap}: {'null' if value is None else format(value, '.2%')} "
+              f"({estimate['found']}/{estimate['n_references']})")
+        print("OpenAlex API calls: 0")
+        return 0
     try:
         key = openalex_key(dotenv_values(Path(".env"), interpolate=False))
         with httpx.Client(timeout=30.0) as http:
             result, missed = measure_recall(args.folder, args.reference, OpenAlexClient(http, key))
     except (OpenAlexError, httpx.HTTPError) as error:
-        return _error(error, _folder_command("recall", args.folder, flags=f" --reference {_quote(args.reference)}"))
+        return _error(error, retry)
     except (OSError, ValueError, KeyError, TypeError):
         return _error("Could not measure recall. Check the run folder, files, and reference DOI or OpenAlex ID.",
                       "research-agent recall --help")
     print(f"References: {result.n_references}")
+    print(f"OpenAlex API calls: {result.api_calls}")
     for name in ("recall_pool", "recall_candidates", "recall_kept"):
         value = getattr(result, name)
         print(f"{name}: {'null' if value is None else format(value, '.2%')}")
+    print("Reference attribution")
+    for stage, stats in result.loss_attribution.items():
+        share = stats["share"]
+        print(f"{stage}: {stats['count']} ({format(share, '.2%') if share is not None else 'n/a'})")
     print(f"Leakage: {'yes' if result.leakage else 'no detected leakage'}")
     if result.leakage:
         locations = []
@@ -354,22 +371,22 @@ def _recall(args: argparse.Namespace) -> int:
         print("WARNING: This older run has no complete pre-ranking search record.", file=sys.stderr)
     print("Most-cited references missed by candidates (year | citations | title)")
     for row in missed:
-        print(f"{row.year or '?'} | {row.cited_by_count} | {row.title}")
+        _print_paper_line(f"{row.year or '?'} | {row.cited_by_count} | {row.title}")
     if result.recall_pool is not None:
         print("Most-cited references missed by the pool (year | citations | title)")
         for row in result.pool_missed:
-            print(f"{row.year or '?'} | {row.cited_by_count} | {row.title}")
+            _print_paper_line(f"{row.year or '?'} | {row.cited_by_count} | {row.title}")
     print("Most-cited references found in the pool but cut")
     for row in result.cut_references:
         work = row.pool_work
-        print(f"{work.rank} | {row.year or '?'} | {row.cited_by_count} | {row.title} | "
-              f"graph={work.graph:.4f}, cites_per_year={work.cites_per_year:.4f}, "
-              f"recency={work.recency:.4f}, keyword={work.keyword:.4f}")
+        _print_paper_line(f"{work.rank} | {row.year or '?'} | {row.cited_by_count} | {row.title} | "
+                          f"graph={work.graph:.4f}, cites_per_year={work.cites_per_year:.4f}, "
+                          f"recency={work.recency:.4f}, keyword={work.keyword:.4f}")
     if not result.cut_references:
         print("None" if result.recall_pool is not None else "Pre-cut pool unavailable.")
     print("References excluded by screening (rank | year | title | reason)")
     for row in result.screening_dropped:
-        print(f"{row.rank} | {row.year or '?'} | {row.title} | {row.screening_reason}")
+        _print_paper_line(f"{row.rank} | {row.year or '?'} | {row.title} | {row.screening_reason}")
     if not result.screening_dropped:
         print("None recorded." if (args.folder / "screening_excluded.csv").exists() else "Screening exclusions unavailable.")
     return 0
@@ -432,6 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
+    recall.add_argument("--cap", type=int, metavar="N", help="Recalculate recall offline from a saved recall baseline.")
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(arguments)
     if args.command in {"discover", "queries"}:
