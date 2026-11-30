@@ -64,6 +64,7 @@ Already installed and configured on this PC. The commands below work in bash, cm
 7. On completion, report only the CLI summary lines: Kept after discovery, Kept after screening, Screening tokens, Minutes, and Run folder. Then stop.
 8. Keep paper output files such as `screened.jsonl` and `candidates.jsonl` closed. Only if the user explicitly asks for a list may you read the titles and years needed for it. Never rank or summarise papers or report findings, numbers, or mechanisms from papers or abstracts.
 9. If asked what the papers say, explain that verified evidence comes from the evidence ledger in later pipeline steps, which are still pending.
+10. If a command fails, follow the `Next:` line of its error. Never try another way.
 
 ## Run status
 

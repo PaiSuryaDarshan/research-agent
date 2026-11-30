@@ -172,7 +172,10 @@ def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkp
     assert (step["status"], step["attempts"], step["error"]) == ("failed", 2, "OpenAlex unavailable")
     assert step["total_attempts"] == 2
     assert step["started_at"] and step["finished_at"]
-    assert "OpenAlex unavailable" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines() == [
+        "Step discover failed: OpenAlex unavailable",
+        f'Next: research-agent run --resume "{folder.as_posix()}"',
+    ]
     assert stages.discover.call_count == 2
     stages.screen_run.assert_not_called()
     if legacy_checkpoint:
@@ -201,7 +204,10 @@ def test_popup_decline_leaves_run_awaiting_approval(stages, capsys, failure):
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
     assert main(["run", "--resume", str(folder), "--approve"]) == 3
-    assert "Scope not approved (pop-up cancelled or unavailable)." in capsys.readouterr().out
+    assert capsys.readouterr().err.splitlines() == [
+        "Scope not approved (pop-up cancelled or unavailable).",
+        f'Next: research-agent scope "{folder.as_posix()}"',
+    ]
     state = read_state(folder)
     assert state["status"] == "awaiting_approval"
     assert "approval" not in state
@@ -280,6 +286,7 @@ def test_invalid_scope_stops_resume_before_popup(stages, capsys, content, proble
     assert main(["run", "--resume", str(folder), "--approve"]) == 2
     error = capsys.readouterr().err
     assert "scope.json" in error and problem in error
+    assert f'Next: research-agent scope "{folder.as_posix()}" --help' in error
     stages.confirm_scope.assert_not_called()
     stages.discover.assert_not_called()
 
@@ -288,5 +295,17 @@ def test_yes_is_rejected(stages, capsys):
     with pytest.raises(SystemExit) as error:
         main(["run", "Capture", "--yes"])
     assert error.value.code == 2
-    assert "unrecognized arguments: --yes" in capsys.readouterr().err
+    output = capsys.readouterr().err
+    assert "unrecognized arguments: --yes" in output
+    assert "Next: research-agent --help" in output
     stages.generate.assert_not_called()
+
+
+def test_query_model_failure_prints_resume_command(stages, capsys):
+    stages.generate.side_effect = LMStudioError("Could not reach LM Studio.")
+    assert main(["run", "Capture"]) == 2
+    folder = run_folder()
+    assert capsys.readouterr().err.splitlines() == [
+        "Step queries failed: Could not reach LM Studio. Start the LM Studio server and load the configured model before retrying.",
+        f'Next: research-agent run --resume "{folder.as_posix()}"',
+    ]

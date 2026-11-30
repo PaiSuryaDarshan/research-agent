@@ -78,3 +78,29 @@ def test_status_with_no_runs_reports_error(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert main(["status"]) == 2
     assert "No saved pipeline runs found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path_style", ["forward", "backward", "basename"])
+def test_status_resolves_folder_paths(tmp_path, monkeypatch, capsys, path_style):
+    monkeypatch.chdir(tmp_path)
+    folder = write_run(tmp_path / "data/runs/run with spaces", "done")
+    relative = folder.relative_to(tmp_path).as_posix()
+    supplied = {
+        "forward": relative,
+        "backward": relative.replace("/", "\\"),
+        "basename": folder.name,
+    }[path_style]
+    assert main(["status", supplied]) == 0
+    assert "Topic: Biochar carbon capture" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [
+    ["run", "--resume"], ["scope"], ["status"], ["screen"], ["recall", "--reference", "W123"],
+])
+def test_missing_folder_points_to_latest_status(tmp_path, monkeypatch, capsys, command):
+    monkeypatch.chdir(tmp_path)
+    assert main([*command, "data\\runs\\missing"]) == 2
+    message, next_line = capsys.readouterr().err.splitlines()
+    assert "Run folder not found" in message
+    assert "Use forward slashes" in message
+    assert next_line == "Next: research-agent status"

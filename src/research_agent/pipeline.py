@@ -26,6 +26,21 @@ class PipelineError(Exception):
     """A run cannot continue with its saved state."""
 
 
+class ScopeError(PipelineError):
+    """The saved scope is missing or invalid."""
+
+
+class ScopeChangedError(PipelineError):
+    """The current scope needs a fresh approval."""
+
+
+class StepFailed(PipelineError):
+    def __init__(self, step: str, cause: Exception) -> None:
+        self.cause = cause
+        detail = "An HTTP request failed." if isinstance(cause, httpx.HTTPError) else str(cause)
+        super().__init__(f"Step {step} failed: {detail or type(cause).__name__}")
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -140,7 +155,7 @@ def _discover(folder: Path, state: dict) -> dict:
     scope: QueryPlan = _read_json(folder / "scope.json")
     topic = state["topic"]
     if _scope_digest(topic, scope) != state.get("approved_scope_digest"):
-        raise PipelineError("scope.json changed after approval. Resume with --approve to review it again.")
+        raise ScopeChangedError("scope.json changed after approval and requires review again.")
     options = state["options"]
     queries = scope["queries"]
     candidates, stats = discover(
@@ -227,19 +242,20 @@ class Pipeline:
         try:
             scope = _read_json(path)
         except (OSError, ValueError) as error:
-            raise PipelineError(f"Cannot read scope.json: {error}") from error
+            detail = error.msg if isinstance(error, json.JSONDecodeError) else "File missing or unreadable."
+            raise ScopeError(f"Cannot read scope.json: {detail}") from error
         if not isinstance(scope, dict):
-            raise PipelineError("Invalid scope.json: expected a JSON object.")
+            raise ScopeError("Invalid scope.json: expected a JSON object.")
         if "anchor" not in scope or not isinstance(scope["anchor"], (str, type(None))):
-            raise PipelineError("Invalid scope.json: anchor must be a string or null.")
+            raise ScopeError("Invalid scope.json: anchor must be a string or null.")
         questions = scope.get("questions")
         if not isinstance(questions, list) or any(not isinstance(item, str) for item in questions):
-            raise PipelineError("Invalid scope.json: questions must be a list of strings.")
+            raise ScopeError("Invalid scope.json: questions must be a list of strings.")
         queries = scope.get("queries")
         if not isinstance(queries, list) or not 1 <= len(queries) <= 10 or any(
             not isinstance(item, str) or not item.strip() for item in queries
         ):
-            raise PipelineError("Invalid scope.json: queries must contain 1 to 10 non-empty strings.")
+            raise ScopeError("Invalid scope.json: queries must contain 1 to 10 non-empty strings.")
         details = scope.get("query_details")
         if not isinstance(details, list) or len(details) != len(queries) or any(
             not isinstance(detail, dict) or detail.get("query") != query
@@ -341,7 +357,7 @@ class Pipeline:
                 step["error"] = step["error"] or "Attempt limit reached before completion."
                 step["finished_at"] = step["finished_at"] or _now()
                 self._save()
-                raise PipelineError(f"{name}: {step['error']}")
+                raise StepFailed(name, PipelineError(step["error"]))
 
             while step["attempts"] < MAX_ATTEMPTS:
                 self.state["status"] = "running"
@@ -352,13 +368,14 @@ class Pipeline:
                 try:
                     result = action(self.folder, self.state)
                 except Exception as error:
-                    step.update(error=str(error) or type(error).__name__, finished_at=_now())
+                    detail = "An HTTP request failed." if isinstance(error, httpx.HTTPError) else str(error)
+                    step.update(error=detail or type(error).__name__, finished_at=_now())
                     if isinstance(error, RETRYABLE) and step["attempts"] < MAX_ATTEMPTS:
                         self._save()
                         continue
                     self.state["status"] = step["status"] = "failed"
                     self._save()
-                    raise
+                    raise StepFailed(name, error) from error
                 step.update(result, status="done", error=None, finished_at=_now())
                 self._save()
                 break

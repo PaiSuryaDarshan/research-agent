@@ -1,6 +1,7 @@
 import argparse
 import sys
 from collections.abc import Sequence
+from os.path import relpath
 from pathlib import Path
 
 import httpx
@@ -13,13 +14,51 @@ from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, norm
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import measure_recall
 from .llm.lmstudio import LMStudioError, local_client
-from .pipeline import Pipeline, PipelineError
+from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
+
+
+def _error(message: str | Exception, command: str, *, code: int = 2) -> int:
+    cause = message.cause if isinstance(message, StepFailed) else message
+    detail = "An HTTP request failed." if isinstance(message, httpx.HTTPError) else str(message)
+    if isinstance(cause, LMStudioError):
+        detail += " Start the LM Studio server and load the configured model before retrying."
+    print(" ".join(detail.split()) or type(message).__name__, file=sys.stderr)
+    print(f"Next: {command}", file=sys.stderr)
+    return code
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(_error(message, f"{self.prog} --help"))
+
+
+def _quote(value: str) -> str:
+    return '"' + value.replace('"', '\\"') + '"'
+
+
+def _folder_command(command: str, folder: Path, *, flags: str = "") -> str:
+    try:
+        relative = Path(relpath(folder)).as_posix()
+    except ValueError:  # Windows paths on different drives cannot be made relative.
+        return "research-agent status"
+    return f"research-agent {command} {_quote(relative)}{flags}"
+
+
+def _resolve_folder(folder: Path) -> Path:
+    supplied = str(folder).replace("\\", "/")
+    path = Path(supplied)
+    if "/" not in supplied and not path.is_dir():
+        path = Path("data/runs") / path
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Run folder not found: {supplied!r}. Use forward slashes in folder paths.")
+    cwd = Path.cwd()
+    return resolved.relative_to(cwd) if resolved.is_relative_to(cwd) else resolved
 
 
 def _screen(args: argparse.Namespace) -> int:
     if args.limit is not None and args.limit < 1:
-        print("--limit must be at least 1.", file=sys.stderr)
-        return 2
+        return _error("--limit must be at least 1.", _folder_command("screen", args.folder, flags=" --limit 1"))
 
     def progress(done: int, total: int, cached: int) -> None:
         if done == 1 or done % 10 == 0 or done == total:
@@ -32,11 +71,12 @@ def _screen(args: argparse.Namespace) -> int:
                 criteria=args.criteria, limit=args.limit, progress=progress,
             )
     except LMStudioError as error:
-        print(error, file=sys.stderr)
-        return 2
+        flags = f" --criteria {_quote(args.criteria)}" if args.criteria is not None else ""
+        if args.limit is not None:
+            flags += f" --limit {args.limit}"
+        return _error(error, _folder_command("screen", args.folder, flags=flags))
     except (OSError, ValueError, KeyError, TypeError):
-        print("Could not read or write the screening run. Check its folder and discovery files.", file=sys.stderr)
-        return 2
+        return _error("Could not read or write the screening run. Check its discovery files.", "research-agent status")
     print("Decisions: " + ", ".join(f"{name}={count}" for name, count in stats["decisions"].items()))
     print(f"Kept: {stats['kept']} | Errors: {stats['errors']} | Cached: {stats['cache_hits']}")
     print(f"Foundational included without screening: {stats['foundational_included']}")
@@ -67,9 +107,10 @@ def _discover(args: argparse.Namespace) -> int:
             query_source="auto" if args.query is None else "manual",
             anchor=plan["anchor"], query_details=plan["query_details"],
         )
-    except (LMStudioError, OpenAlexError, ValueError) as error:
-        print(error, file=sys.stderr)
-        return 2
+    except (LMStudioError, OpenAlexError, httpx.HTTPError) as error:
+        return _error(error, args.retry_command)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Discovery could not finish: {error}", "research-agent discover --help")
     for query, hits in stats.per_query_hits.items():
         print(f"{query}: {hits} hits")
     for query, hits in stats.arxiv_hits.items():
@@ -120,9 +161,8 @@ def _print_paper_line(text: str) -> None:
 def _queries(args: argparse.Namespace) -> int:
     try:
         plan = generate(args.topic)
-    except (LMStudioError, ValueError) as error:
-        print(error, file=sys.stderr)
-        return 2
+    except (LMStudioError, OSError, ValueError) as error:
+        return _error(error, args.retry_command if isinstance(error, LMStudioError) else "research-agent queries --help")
     _print_scope(plan)
     return 0
 
@@ -159,16 +199,21 @@ def _scope(args: argparse.Namespace) -> int:
         try:
             replacements.append((int(number), query))
         except ValueError:
-            print(f"--replace-query expects a query number, got {number!r}.", file=sys.stderr)
-            return 2
+            return _error(f"--replace-query expects a query number, got {number!r}.",
+                          _folder_command("scope", args.folder))
     try:
         plan = Pipeline(args.folder).edit_scope(
             add_queries=args.add_query, remove_queries=args.remove_query, replace_queries=replacements,
             anchor=args.set_anchor, add_questions=args.add_question, remove_questions=args.remove_question,
         )
-    except (PipelineError, OSError, ValueError, KeyError, TypeError) as error:
-        print(error, file=sys.stderr)
-        return 2
+    except ScopeError as error:
+        return _error(error, _folder_command("scope", args.folder, flags=" --help"))
+    except PipelineError as error:
+        command = "status" if "only while" in str(error) else "scope"
+        return _error(error, _folder_command(command, args.folder))
+    except (OSError, ValueError, KeyError, TypeError):
+        return _error("Could not read or save the run state. Check the run folder and use forward slashes.",
+                      "research-agent status")
     anchor_words = set(normalize_query(plan["anchor"] or "").split())
     if anchor_words and any((args.add_query, args.remove_query, args.replace_query, args.set_anchor,
                              args.add_question, args.remove_question)):
@@ -214,8 +259,10 @@ def _status(args: argparse.Namespace) -> int:
                 lines.append(f"Kept after {label}: {kept}")
         lines.append(f"Run folder: {run.folder}")
     except (PipelineError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"Could not read run status: {error}", file=sys.stderr)
-        return 2
+        if isinstance(error, FileNotFoundError):
+            return _error("Run folder has no state.json. Use forward slashes for folder paths.",
+                          "research-agent status")
+        return _error(f"Could not read run status: {error}", "research-agent run --help")
     print("\n".join(lines))
     return 0
 
@@ -235,8 +282,8 @@ def _run(args: argparse.Namespace) -> int:
             pipeline = Pipeline(args.resume)
         status = pipeline.run(approve=args.approve)
         if status == "approval_declined":
-            print("Scope not approved (pop-up cancelled or unavailable).")
-            return 3
+            return _error("Scope not approved (pop-up cancelled or unavailable).",
+                          _folder_command("scope", pipeline.folder), code=3)
         if status == "awaiting_approval":
             _print_scope(pipeline.read_scope())
             print("Use research-agent scope to change the scope before approving.")
@@ -252,11 +299,15 @@ def _run(args: argparse.Namespace) -> int:
             print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
             print(f"Run folder: {pipeline.folder}")
     except Exception as error:
-        print(str(error) or type(error).__name__, file=sys.stderr)
-        folder = pipeline.folder if pipeline is not None else args.resume
-        if folder is not None:
-            print(f"Run folder: {folder}", file=sys.stderr)
-        return 2
+        if pipeline is None:
+            if args.resume is not None:
+                return _error("Could not read state.json in the run folder. Use forward slashes for folder paths.",
+                              "research-agent status")
+            return _error(f"Could not create the run: {error}", "research-agent run --help")
+        if isinstance(error, ScopeError):
+            return _error(error, _folder_command("scope", pipeline.folder, flags=" --help"))
+        flags = " --approve" if isinstance(getattr(error, "cause", None), ScopeChangedError) else ""
+        return _error(error, _folder_command("run --resume", pipeline.folder, flags=flags))
     return 0
 
 
@@ -265,12 +316,11 @@ def _recall(args: argparse.Namespace) -> int:
         key = openalex_key(dotenv_values(Path(".env"), interpolate=False))
         with httpx.Client(timeout=30.0) as http:
             result, missed = measure_recall(args.folder, args.reference, OpenAlexClient(http, key))
-    except OpenAlexError as error:
-        print(error, file=sys.stderr)
-        return 2
-    except (OSError, ValueError, TypeError):
-        print("Could not measure recall. Check the run folder, files, and reference DOI or OpenAlex ID.", file=sys.stderr)
-        return 2
+    except (OpenAlexError, httpx.HTTPError) as error:
+        return _error(error, _folder_command("recall", args.folder, flags=f" --reference {_quote(args.reference)}"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return _error("Could not measure recall. Check the run folder, files, and reference DOI or OpenAlex ID.",
+                      "research-agent recall --help")
     print(f"References: {result.n_references}")
     for name in ("recall_pool", "recall_candidates", "recall_kept"):
         value = getattr(result, name)
@@ -311,7 +361,7 @@ def _recall(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="research-agent",
         description="Create a science review with traceable citations.",
     )
@@ -367,7 +417,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
-    args = parser.parse_args(argv)
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    args = parser.parse_args(arguments)
+    if args.command in {"discover", "queries"}:
+        args.retry_command = "research-agent " + args.command + " " + " ".join(map(_quote, arguments[1:]))
+    try:
+        folder_arg = "resume" if args.command == "run" else "folder"
+        if (folder := getattr(args, folder_arg, None)) is not None:
+            setattr(args, folder_arg, _resolve_folder(folder))
+    except (OSError, ValueError) as error:
+        return _error(error, "research-agent status")
 
     if args.command == "discover":
         return _discover(args)

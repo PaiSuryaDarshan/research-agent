@@ -108,5 +108,7 @@ def test_scope_refuses_runs_outside_approval_pause(paused_scope, capsys, flags):
     state_path.write_text(json.dumps(state), encoding="utf-8")
     original = scope_path.read_bytes()
     assert main(["scope", str(state_path.parent), *flags]) == 2
-    assert "only while the run is awaiting_approval" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "only while the run is awaiting_approval" in error
+    assert f'Next: research-agent status "{state_path.parent.as_posix()}"' in error
     assert scope_path.read_bytes() == original
