@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime
 from math import log1p
 
 from .dedup import search_references
-from .models import Candidate, is_work_id, work_id
+from .models import DEFAULT_MAX_CANDIDATES, Candidate, is_work_id, work_id
 
 RANKING_WEIGHTS = {"graph": 0.35, "cites_per_year": 0.25, "recency": 0.15, "keyword": 0.25}
 STOPWORDS = frozenset(
@@ -41,7 +41,7 @@ def rank_candidates(
     topic: str,
     queries: Sequence[str],
     current_year: int,
-    max_candidates: int | None = 300,
+    max_candidates: int | None = DEFAULT_MAX_CANDIDATES,
     *,
     foundational_min: int = 3,
 ) -> list[Candidate]:

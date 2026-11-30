@@ -8,7 +8,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
-from .agents.research.models import DEFAULT_SOURCES
+from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
@@ -293,7 +293,7 @@ def _run(args: argparse.Namespace) -> int:
             pipeline = Pipeline.create(
                 args.topic, args.setup or "local",
                 max_per_query=50 if args.max_per_query is None else args.max_per_query,
-                max_candidates=300 if args.max_candidates is None else args.max_candidates,
+                max_candidates=DEFAULT_MAX_CANDIDATES if args.max_candidates is None else args.max_candidates,
                 criteria=args.criteria,
                 no_arxiv=args.no_arxiv,
             )
@@ -465,7 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Record the model setup for a new run (default: local).",
     )
     run.add_argument("--max-per-query", type=int, metavar="N", help="Search results per query (default: 50).")
-    run.add_argument("--max-candidates", type=int, metavar="N", help="Ranked candidates to keep (default: 300).")
+    run.add_argument("--max-candidates", type=int, metavar="N", help=f"Ranked candidates to keep (default: {DEFAULT_MAX_CANDIDATES}).")
     run.add_argument("--criteria", help="Additional inclusion criteria for screening.")
     run.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     scope = commands.add_parser(
@@ -491,7 +491,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     discovery.add_argument("--no-abstracts", action="store_true", help="Skip abstract fallback lookups.")
     discovery.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     discovery.add_argument("--top-k", type=int, default=5, help="Number of seeds for forward expansion.")
-    discovery.add_argument("--max-candidates", type=int, default=300, help="Maximum ranked candidates to keep.")
+    discovery.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES,
+                           help="Maximum ranked candidates to keep (default: %(default)s).")
     discovery.add_argument("--foundational-min", type=int, metavar="N",
                            help="Override the minimum citing search hits (default: 6%% of hits rounded up, at least 3).")
     discovery.add_argument("--exclude", action="append", default=[], metavar="ID_OR_DOI",

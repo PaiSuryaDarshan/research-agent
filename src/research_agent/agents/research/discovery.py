@@ -20,7 +20,7 @@ from .dedup import deduplicate
 from .expansion import backward, forward
 from .feedback import feedback_queries
 from .models import (
-    DEFAULT_SOURCES, AbstractSource, Candidate, DiscoveryStats, FoundationalPaper,
+    DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES, AbstractSource, Candidate, DiscoveryStats, FoundationalPaper,
     SearchSource, normalize_doi, work_id,
 )
 from .openalex import OpenAlexClient, OpenAlexError, is_work_id, openalex_key
@@ -38,7 +38,7 @@ def discover(
     client: OpenAlexClient | None = None,
     expand: bool = True,
     top_k: int = 5,
-    max_candidates: int = 300,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
     fill_abstracts: bool = True,
     abstract_lookup: AbstractLookup | None = None,
     exclude: Sequence[str] = (),

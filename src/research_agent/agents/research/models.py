@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 AbstractSource = Literal["openalex", "arxiv", "semantic_scholar", "s2_tldr", "crossref", "none"]
 SearchSource = Literal["openalex", "arxiv"]
 DEFAULT_SOURCES: tuple[SearchSource, ...] = ("openalex", "arxiv")
+DEFAULT_MAX_CANDIDATES = 1000
 
 
 class SearchKeyword(BaseModel):

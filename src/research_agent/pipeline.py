@@ -14,7 +14,7 @@ from unicodedata import normalize
 import httpx
 
 from .agents.research.discovery import discover, save_run
-from .agents.research.models import DEFAULT_SOURCES
+from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexError
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
@@ -212,8 +212,13 @@ def _discover(folder: Path, state: dict) -> dict:
 
 def _screen(folder: Path, state: dict) -> dict:
     discovery_folder = folder / state["steps"]["discover"]["paths"]["discovery"]
+
+    def progress(done: int, total: int, cached: int) -> None:
+        if done % 50 == 0 or done == total:
+            print(f"Screened {done}/{total} ({cached} cached)", flush=True)
+
     with _trace_model(state["steps"]["screen"]) as client:
-        stats = screen_run(discovery_folder, client, criteria=state["options"]["criteria"])
+        stats = screen_run(discovery_folder, client, criteria=state["options"]["criteria"], progress=progress)
     return {
         "paths": {
             "screened": str((discovery_folder / "screened.jsonl").relative_to(folder)),
@@ -245,7 +250,7 @@ class Pipeline:
     @classmethod
     def create(
         cls, topic: str, setup: str = "local", *, max_per_query: int = 50,
-        max_candidates: int = 300, criteria: str | None = None,
+        max_candidates: int = DEFAULT_MAX_CANDIDATES, criteria: str | None = None,
         no_arxiv: bool = False,
     ) -> "Pipeline":
         ascii_topic = normalize("NFKD", topic).encode("ascii", "ignore").decode()

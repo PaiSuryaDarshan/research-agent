@@ -2,7 +2,7 @@ import json
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -96,7 +96,7 @@ def test_resume_with_approval_finishes_and_reuses_options(stages, capsys):
     assert stages.save_run.call_args.kwargs["runs_dir"] == folder
     assert state["steps"]["discover"]["paths"]["discovery"] == "discovery"
     stages.screen_run.assert_called_once_with(
-        folder / "discovery", stages.generate.call_args.kwargs["client"], criteria="Lab studies",
+        folder / "discovery", stages.generate.call_args.kwargs["client"], criteria="Lab studies", progress=ANY,
     )
     output = capsys.readouterr().out
     assert "Kept after discovery: 8" in output
@@ -124,6 +124,26 @@ def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "seconds: 1.00 | model: fake-qwen | tokens_in: 30 | tokens_out: 12 | calls: 2" in output
     assert "Totals: 5.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
+
+
+def test_run_default_cap_and_screening_progress(stages, capsys):
+    stats = stages.screen_run.return_value
+
+    def screen(*args, progress, **kwargs):
+        for done in range(1, 122):
+            progress(done, 121, 0)
+        return stats
+
+    stages.screen_run.side_effect = screen
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    assert read_state(folder)["options"]["max_candidates"] == 1000
+    capsys.readouterr()
+    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert stages.discover.call_args.kwargs["max_candidates"] == 1000
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("Screened ")] == [
+        "Screened 50/121 (0 cached)", "Screened 100/121 (0 cached)", "Screened 121/121 (0 cached)",
+    ]
 
 
 def test_run_persists_no_arxiv_through_resume(stages):
