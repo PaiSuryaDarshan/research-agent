@@ -210,3 +210,21 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Why:** fixed branches made Qwen echo the branch names ("analysis measurement methods characterize biomass pyrolysis") instead of naming techniques, and kept recall fell to 5.4%. A 9B model doesn't reliably know a field's technique names; the papers found in the first round do. Using their keywords (pseudo-relevance feedback, a standard search technique) needs no topic-specific rules.
 - **Rejected:** few-shot examples of technique names (topic-specific); more queries from Qwen (more generic queries, bigger pool, harsher cut); waiting for cloud scoping (plan step 14) with weak discovery until then
 - **Date:** 2026-11-25
+
+### D-050 — Scope approval is a desktop pop-up only a person can click (extends D-044)
+- **Decision:** `run --resume <folder> --approve` opens a Windows dialog showing the topic, anchor, questions and queries; the run continues only if I click OK. Cancel, a missing desktop session or any error counts as not approved (exit code 3). No flag, environment variable or setting skips it; `--yes` is removed until scheduled runs are designed. A scope edited after approval must be approved again. The approval is recorded in the run's state by code.
+- **Why:** in live tests Hermes on Qwen 9B approved the scope itself twice, ignoring the skill's rules, and a Hermes config rule meant to block `--approve` didn't stop it. A model can type commands but can't click a desktop dialog, so the checkpoint holds whatever the agent does.
+- **Rejected:** a rule in the skill (ignored); Hermes `approvals.deny` (didn't block it); me running the approval command by hand (works, but takes me out of the chat)
+- **Date:** 2026-11-30
+
+### D-051 — arXiv as a second search source, with preprint-aware de-duplication (amends D-030)
+- **Decision:** every query also searches arXiv. arXiv hits are mapped to OpenAlex (by arXiv DOI or journal DOI) to get citation data; unmatched recent preprints get up to 15 reserved slots beyond the cap. De-duplication matches by DOI, OpenAlex id, arXiv id, then normalised title + first author + year within 2, keeping the published version and recording the others. Other preprint servers (ChemRxiv, engrXiv, …) get their own search only where counts of their DOIs in our pools show OpenAlex misses them.
+- **Why:** I've had coverage problems with OpenAlex; in the first smoke test 7 of 20 arXiv hits had no OpenAlex match. Preprints and journal versions carry different DOIs, so DOI matching alone would count them twice. Measuring before adding each server avoids building searches nobody needs.
+- **Rejected:** OpenAlex only; adding every preprint server at once
+- **Date:** 2026-11-30
+
+### D-052 — The bounded search agent is the first autonomous stage, built after cloud keys (extends the note in D-043)
+- **Decision:** search becomes an agent only inside a budget: it returns a JSON plan of search actions; code checks every tool exists, the arguments are valid, the order makes sense and the plan fits the budget (maximum searches, papers, tokens) before running it. The agent decides what to search next and when it's done; code decides whether it's allowed. Built after cloud keys (plan step 15) and benchmarked as arm B against the fixed search (D-046).
+- **Why:** search is the one open-ended stage, so it's where autonomy can pay off. A 9B model is unlikely to plan searches well, so building it before stronger models are available would mostly measure the model.
+- **Rejected:** a fully autonomous research agent end to end (see `why_agentic_workflow.md`); building it on Qwen first
+- **Date:** 2026-11-30

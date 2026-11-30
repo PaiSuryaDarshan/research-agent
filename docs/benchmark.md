@@ -185,3 +185,9 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Why:** the workflow design (D-043, D-045) claims structure buys accuracy and recall at the cost of speed. That claim needs testing against a real autonomous system, not just argued. Predictions recorded in advance make the results credible whichever way they go.
 - **Rejected:** comparing only my own setups (can't show whether the structure itself helps); choosing what to emphasise after seeing results
 - **Date:** 2026-11-30
+
+### D-053 — Evaluate before building more: screening test set and loss attribution
+- **Decision:** before full texts (plan step 7), I label ~100 papers sampled from past runs as include/exclude. `research-agent eval-screening` scores precision and recall for each screening setup (model, quantisation, reasoning effort), with recall weighted higher. Recall reports also attribute every missed reference to the stage that lost it (no query found it / cut by ranking / dropped by screening), summed across topics.
+- **Why:** a component evaluation answers "which model should screen?" with numbers and is reused whenever a prompt or model changes. Loss attribution shows which stage to fix first instead of guessing.
+- **Rejected:** choosing the screening model by impression; judging screening only through final reports
+- **Date:** 2026-11-30

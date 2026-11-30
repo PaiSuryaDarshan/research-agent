@@ -61,3 +61,22 @@ How research-agent is built: stack, repo, workflow. What the system *is* lives i
 - **Why:** downloading and dropping in files every step was tedious; one paste now covers code and docs.
 - **Rejected:** full replacement files (D-001's original hand-over); letting Codex write doc text itself (docs would drift from the decisions made with Claude)
 - **Date:** 2026-11-25
+
+### D-047 — Codex commits and pushes in BAP jobs (replaces the commit part of D-001 and "Codex still never commits" in D-034)
+- **Decision:** prompts go to Codex through BAP after I approve them. Codex runs the tests, stages only the intended files by path, checks the staged list for `.env`, `data/`, PDFs, model files and personal data, then commits with my git identity and pushes. No force-push, amend or rebase. If the tests fail, it stops without committing.
+- **Why:** copy-pasting commit blocks was the slowest part of every step; the checks keep the public repo clean without me in the loop for each commit.
+- **Rejected:** me committing by hand (D-001's original rule); `git add -A` (could stage run data or secrets)
+- **Date:** 2026-11-30
+
+### D-048 — Agents act only through validated CLI commands; errors state the next command
+- **Decision:** Hermes (and any later agent) changes nothing directly: no file edits, no inline Python, no importing modules. Every action is a CLI command that validates its input (`run`, `scope`, `status`, later `models`). Every error message says what went wrong and which command to run next. Each step records its timing and tokens in the run's state.
+- **Why:** in the first live tests, Qwen 9B rewrote `scope.json` with `python -c` (corrupting it) and improvised after bare errors such as `'query_details'`. A validated command can't corrupt state, and an error that names the next command leaves nothing to improvise. Timing and tokens per step are the start of traces for error analysis.
+- **Rejected:** stricter wording in the skill alone (tried four times; each fixed one failure); letting agents edit run files
+- **Date:** 2026-11-30
+
+### D-049 — Parse PDFs with MinerU only; no vision-model transcription
+- **Decision:** full texts are parsed by MinerU. A vision LLM is not used to transcribe pages.
+- **Why:** born-digital PDFs already contain their text; MinerU extracts it character for character and returns page positions, which the verbatim quote checks and ledger locations need. A vision model retypes text from an image and can reword sentences or misread numbers, which breaks the quote check. It is also much slower (every word is generated as output).
+- **Rejected:** Qwen vision transcription; a parser comparison now (MinerU trusted; revisit only if extraction checks show parsing errors)
+- **Note:** a vision model may still check extracted tables against the page image later.
+- **Date:** 2026-11-30

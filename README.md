@@ -31,7 +31,8 @@ The available setups are `premium`, `optimized`, `budget`, and `local`. The defa
 
 ## Project documents
 
-- [Plan](plan.md)
+- [Plan](docs/plan.md)
+- [Why an agentic workflow, not a fully autonomous agent](docs/why_agentic_workflow.md)
 - [Design decisions](design_decisions.md)
 - [Engineering decisions](engineering_decisions.md)
 - [Benchmark plan](benchmark.md)
