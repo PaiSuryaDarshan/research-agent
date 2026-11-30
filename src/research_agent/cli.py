@@ -8,11 +8,11 @@ from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.queries import QueryPlan, generate
+from .agents.research.queries import QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import measure_recall
 from .llm.lmstudio import LMStudioError, local_client
-from .pipeline import Pipeline
+from .pipeline import Pipeline, PipelineError
 
 
 def _screen(args: argparse.Namespace) -> int:
@@ -128,6 +128,41 @@ def _print_scope(plan: QueryPlan) -> None:
         print(f"{number}. {query} [{detail['branch']}; anchor appended: {appended}]")
 
 
+def _print_approval(folder: Path) -> None:
+    print(f"Run folder: {folder}")
+    quoted = str(folder)
+    if any(character.isspace() for character in quoted):
+        quoted = f'"{quoted}"'
+    print(f"Approve with: research-agent run --resume {quoted} --approve")
+
+
+def _scope(args: argparse.Namespace) -> int:
+    replacements = []
+    for number, query in args.replace_query:
+        try:
+            replacements.append((int(number), query))
+        except ValueError:
+            print(f"--replace-query expects a query number, got {number!r}.", file=sys.stderr)
+            return 2
+    try:
+        plan = Pipeline(args.folder).edit_scope(
+            add_queries=args.add_query, remove_queries=args.remove_query, replace_queries=replacements,
+            anchor=args.set_anchor, add_questions=args.add_question, remove_questions=args.remove_question,
+        )
+    except (PipelineError, OSError, ValueError, KeyError, TypeError) as error:
+        print(error, file=sys.stderr)
+        return 2
+    anchor_words = set(normalize_query(plan["anchor"] or "").split())
+    if anchor_words and any((args.add_query, args.remove_query, args.replace_query, args.set_anchor,
+                             args.add_question, args.remove_question)):
+        for number, query in enumerate(plan["queries"], 1):
+            if anchor_words.isdisjoint(normalize_query(query).split()):
+                print(f"Warning: query {number} contains no words from anchor {plan['anchor']!r}.", file=sys.stderr)
+    _print_scope(plan)
+    _print_approval(args.folder)
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     pipeline = None
     try:
@@ -146,12 +181,8 @@ def _run(args: argparse.Namespace) -> int:
             return 3
         if status == "awaiting_approval":
             _print_scope(pipeline.read_scope())
-            print(f"Run folder: {pipeline.folder}")
-            print("You can edit scope.json in the run folder before approving.")
-            folder = str(pipeline.folder)
-            if any(character.isspace() for character in folder):
-                folder = f'"{folder}"'
-            print(f"Approve with: research-agent run --resume {folder} --approve")
+            print("Use research-agent scope to change the scope before approving.")
+            _print_approval(pipeline.folder)
         else:
             steps = pipeline.state["steps"]
             screened = steps["screen"]
@@ -237,6 +268,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--max-per-query", type=int, metavar="N", help="Search results per query (default: 50).")
     run.add_argument("--max-candidates", type=int, metavar="N", help="Ranked candidates to keep (default: 300).")
     run.add_argument("--criteria", help="Additional inclusion criteria for screening.")
+    scope = commands.add_parser(
+        "scope", help="Show or edit a run awaiting approval.",
+        description="Show or edit a run awaiting approval. Numbers refer to the scope before edits.",
+    )
+    scope.add_argument("folder", type=Path, metavar="FOLDER", help="Folder of the paused run.")
+    scope.add_argument("--add-query", action="append", default=[], metavar="Q", help="Append a query.")
+    scope.add_argument("--remove-query", action="append", default=[], type=int, metavar="N", help="Remove query N.")
+    scope.add_argument("--replace-query", action="append", default=[], nargs=2, metavar=("N", "Q"),
+                       help="Replace query N with Q.")
+    scope.add_argument("--set-anchor", metavar="A", help="Set the search anchor.")
+    scope.add_argument("--add-question", action="append", default=[], metavar="Q", help="Append a research question.")
+    scope.add_argument("--remove-question", action="append", default=[], type=int, metavar="N",
+                       help="Remove research question N.")
     discovery = commands.add_parser("discover", help="Find candidate works in OpenAlex.")
     discovery.add_argument("topic")
     discovery.add_argument("--query", action="append", help="Search query. Repeat for multiple queries.")
@@ -264,6 +308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _discover(args)
     if args.command == "queries":
         return _queries(args)
+    if args.command == "scope":
+        return _scope(args)
     if args.command == "screen":
         return _screen(args)
     if args.command == "recall":

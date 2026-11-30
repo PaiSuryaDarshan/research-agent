@@ -2,6 +2,7 @@ import ctypes
 import json
 import re
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -12,7 +13,7 @@ import httpx
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexError
-from .agents.research.queries import QueryPlan, generate
+from .agents.research.queries import QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
 from .llm.lmstudio import LMStudioError, local_client
 
@@ -100,6 +101,36 @@ def _scope_digest(topic: str, scope: QueryPlan) -> str:
     return sha256(json.dumps(reviewed).encode("utf-8")).hexdigest()
 
 
+def _edit_numbered(
+    values: list[str], *, label: str, remove: Sequence[int] = (),
+    replace: Sequence[tuple[int, str]] = (), add: Sequence[str] = (),
+) -> list[tuple[int | None, str]]:
+    for number in [*remove, *(number for number, _ in replace)]:
+        if not 1 <= number <= len(values):
+            raise PipelineError(f"{label} number {number} is out of range (1 to {len(values)}).")
+    rows = list(enumerate(values, 1))
+    for number in sorted(set(remove), reverse=True):
+        del rows[number - 1]
+    replacements = {}
+    for number, value in replace:
+        if number in remove:
+            raise PipelineError(f"Cannot replace {label.lower()} {number} because it is also being removed.")
+        replacements[number] = _edit_text(value, label)
+    edited = [(None, replacements[number]) if number in replacements else (number, value) for number, value in rows]
+    edited.extend((None, _edit_text(value, label)) for value in add)
+    unique = {}
+    for row in edited:
+        unique.setdefault(normalize_query(row[1]), row)
+    return list(unique.values())
+
+
+def _edit_text(value: str, label: str) -> str:
+    value = value.strip()
+    if not value:
+        raise PipelineError(f"{label} cannot be empty.")
+    return value
+
+
 def _discover(folder: Path, state: dict) -> dict:
     scope: QueryPlan = _read_json(folder / "scope.json")
     topic = state["topic"]
@@ -178,7 +209,7 @@ class Pipeline:
         })
         return cls(folder)
 
-    def read_scope(self) -> QueryPlan:
+    def read_scope(self, *, repair: bool = True) -> QueryPlan:
         path = self.folder / "scope.json"
         try:
             scope = _read_json(path)
@@ -206,8 +237,47 @@ class Pipeline:
             scope["query_details"] = [
                 {"query": query, "branch": "manual", "anchor_appended": False} for query in queries
             ]
-            _write_json(path, scope)
+            if repair:
+                _write_json(path, scope)
         return scope
+
+    def edit_scope(
+        self, *, add_queries: Sequence[str] = (), remove_queries: Sequence[int] = (),
+        replace_queries: Sequence[tuple[int, str]] = (), anchor: str | None = None,
+        add_questions: Sequence[str] = (), remove_questions: Sequence[int] = (),
+    ) -> QueryPlan:
+        if self.state["status"] != "awaiting_approval":
+            raise PipelineError("The scope is available only while the run is awaiting_approval.")
+        before = self.read_scope(repair=False)
+        if not any((add_queries, remove_queries, replace_queries, anchor is not None, add_questions, remove_questions)):
+            return before
+        queries = _edit_numbered(
+            before["queries"], label="Query", remove=remove_queries, replace=replace_queries, add=add_queries,
+        )
+        if not 1 <= len(queries) <= 10:
+            raise PipelineError("Scope must contain 1 to 10 queries after removing duplicates.")
+        questions = _edit_numbered(
+            before["questions"], label="Question", remove=remove_questions, add=add_questions,
+        )
+        after: QueryPlan = {
+            "anchor": before["anchor"] if anchor is None else _edit_text(anchor, "Anchor"),
+            "questions": [text for _, text in questions],
+            "queries": [text for _, text in queries],
+            "query_details": [
+                {"query": text, "branch": "manual", "anchor_appended": False}
+                if number is None else before["query_details"][number - 1]
+                for number, text in queries
+            ],
+        }
+        changes = {
+            key: {"before": before[key], "after": after[key]}
+            for key in ("anchor", "questions", "queries", "query_details") if before[key] != after[key]
+        }
+        if changes:
+            _write_json(self.folder / "scope.json", after)
+            self.state.setdefault("scope_edits", []).append({"at": _now(), "changes": changes})
+            self._save()
+        return after
 
     def _save(self) -> None:
         self.state["updated_at"] = _now()

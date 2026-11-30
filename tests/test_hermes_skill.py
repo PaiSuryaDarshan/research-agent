@@ -39,13 +39,15 @@ def test_hermes_skill_uses_short_shell_neutral_instructions():
     assert len(skill.splitlines()) <= 120
 
 
-def test_hermes_skill_flags_exist_in_run_help(capsys):
+def test_hermes_skill_flags_exist_in_cli_help(capsys):
     skill_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", SKILL_PATH.read_text(encoding="utf-8")))
     assert {"--resume", "--approve"} <= skill_flags
-    with pytest.raises(SystemExit) as result:
-        main(["run", "--help"])
-    assert result.value.code == 0
-    help_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", capsys.readouterr().out))
+    help_flags = set()
+    for command in ("run", "scope"):
+        with pytest.raises(SystemExit) as result:
+            main([command, "--help"])
+        assert result.value.code == 0
+        help_flags.update(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", capsys.readouterr().out))
     assert skill_flags <= help_flags
 
 
@@ -58,6 +60,8 @@ def test_hermes_skill_requires_running_the_pipeline_first():
 def test_hermes_skill_opens_popup_and_never_edits_files():
     skill = SKILL_PATH.read_text(encoding="utf-8")
     assert "Approval happens only in the pop-up" in skill
+    assert "Change the scope only with the scope command." in skill
+    assert 'research-agent.exe scope \\"<run folder>\\" --add-query' in skill
     assert "Never create, edit or delete any file, including scope.json and state.json." in skill
     assert "edit only the" not in skill
     assert "json.tool" not in skill

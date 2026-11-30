@@ -65,7 +65,7 @@ def test_new_run_pauses_at_approval(stages, capsys):
     assert "Anchor: carbon capture" in output
     assert "Which materials work?" in output
     assert "carbon capture sorbents" in output
-    assert "You can edit scope.json" in output
+    assert "Use research-agent scope" in output
     assert f"Approve with: research-agent run --resume {folder} --approve" in output
 
 
