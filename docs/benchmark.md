@@ -83,6 +83,30 @@ Quantisation comparison (D-024): same papers, same prompt, extraction run with Q
 
 I may add or swap topics. Once frozen, the set stays fixed so results stay comparable over time.
 
+## Pre-registered expectations: workflow vs autonomous agent
+Written 2026-11-30, before any comparison is run, so the results can't be read selectively afterwards.
+
+Three arms, run on the same topics with the same models:
+- **A. Workflow, fixed search:** this pipeline as built.
+- **B. Workflow, bounded search agent:** the same pipeline, with search replaced by an agent working within a code-enforced budget.
+- **C. GPT Researcher:** an open-source research agent, pointed at the same models through an OpenAI-compatible endpoint (LM Studio locally, the same cloud models later).
+
+What I expect A (and B) to do against C:
+
+| Measure | Expectation | Reason |
+|---|---|---|
+| Citation accuracy (quote exists in the source and supports the claim) | **A wins clearly** | Claims only come from the evidence ledger, with verbatim quotes checked by code. C cites web pages, not checked quotes |
+| Recall of the references cited by the reference review | **A probably wins** | OpenAlex + arXiv + citation expansion targets the academic literature. C searches the web by default |
+| Fabricated or unresolvable references | **A wins** | DOI and quote checks block them |
+| Wall-clock time per report | **C wins** | A screens, parses PDFs and extracts per paper |
+| Cost per report | **C probably wins** | A reads far more text, even though most of it runs locally |
+| Readability and breadth of the prose | **Unclear; C may win early** | Until A's Writer exists and synthesis uses a cloud model, A's prose will likely be weaker |
+| Runs completing on a local 9B model | **Unknown** | C's documentation says it is mostly tested on GPT models |
+
+What would change my mind: if A doesn't beat C on citation accuracy and recall, the extra structure isn't paying for itself, and the design needs rethinking. If B beats A on recall at acceptable cost, search moves to the bounded agent.
+
+Source differences (C searches the web, A searches OpenAlex and arXiv) are reported alongside the results, not hidden.
+
 ## Results
 Preliminary discovery-recall runs, 2026-11-25. Topic: kinetic modelling of biomass pyrolysis. Reference: W4413216169 (Shakor et al. 2025, a broad TGA kinetics review that also cites off-topic work, so raw recall is a lower bound).
 
@@ -155,3 +179,9 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Why:** step 4 needs a number, not an impression. A recent review's reference list is an independent, expert-made list of what matters for the topic. Raw recall against all references is a lower bound, since broad reviews also cite off-topic work; the missed-references CSV shows which misses actually matter.
 - **Rejected:** me picking "key references" by hand for every topic (slow, not repeatable); judging recall only from the top 10 (says nothing about coverage)
 - **Date:** 2026-11-25
+
+### D-046 — External autonomous baseline, with predictions recorded first
+- **Decision:** add GPT Researcher, run on the same models, as an external baseline arm (C) next to the fixed workflow (A) and the bounded search agent (B). Write the expected outcome per measure into this file before the comparison is run.
+- **Why:** the workflow design (D-043, D-045) claims structure buys accuracy and recall at the cost of speed. That claim needs testing against a real autonomous system, not just argued. Predictions recorded in advance make the results credible whichever way they go.
+- **Rejected:** comparing only my own setups (can't show whether the structure itself helps); choosing what to emphasise after seeing results
+- **Date:** 2026-11-30
