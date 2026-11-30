@@ -78,6 +78,7 @@ def _discover(args: argparse.Namespace) -> int:
     print(f"Backward added: {stats.backward_added}")
     print(f"Forward added: {stats.forward_added}")
     print(f"After de-dup: {stats.total_after_dedup}")
+    print("Duplicates merged: " + ", ".join(f"{rule}={count}" for rule, count in stats.duplicates_merged.items()))
     print(f"Kept: {stats.kept}")
     print(f"Foundational threshold: {stats.foundational_min}")
     print(f"Foundational: {stats.foundational_count} | Added beyond cap: {stats.foundational_added}")

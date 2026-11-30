@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 from pydantic import BaseModel, Field, field_validator
 
-from research_agent.agents.research.models import Candidate, normalize_doi, work_id
+from research_agent.agents.research.models import Candidate, is_work_id, normalize_doi, work_id
 from research_agent.agents.research.openalex import OpenAlexClient
 
 TITLE_FIELDS = "id,doi,display_name,publication_year,cited_by_count"
@@ -16,6 +16,7 @@ TITLE_FIELDS = "id,doi,display_name,publication_year,cited_by_count"
 class RunWork(BaseModel):
     openalex_id: str
     doi: str | None = None
+    merged_ids: list[str] = Field(default_factory=list)
     rank: int | None = None
     found_by: list[str] = []
     via: list[str] = []
@@ -60,6 +61,12 @@ class RunIndex:
     def __init__(self, entries: Sequence[RunWork]) -> None:
         self._ids = {work_id(item.openalex_id): item for item in entries}
         self._dois = {item.doi: item for item in entries if item.doi}
+        for item in entries:
+            for identifier in item.merged_ids:
+                if is_work_id(identifier):
+                    self._ids.setdefault(work_id(identifier), item)
+                elif doi := normalize_doi(identifier):
+                    self._dois.setdefault(doi, item)
 
     def find(self, id_: str, doi: str | None) -> RunWork | None:
         return self._ids.get(id_) or self._dois.get(doi)

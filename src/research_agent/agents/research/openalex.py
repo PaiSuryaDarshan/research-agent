@@ -9,17 +9,14 @@ from urllib.parse import quote
 
 import httpx
 
-from .models import Candidate, normalize_doi, work_id
+from .dedup import arxiv_id
+from .models import Candidate, is_work_id, normalize_doi, work_id
 
 WORKS_URL = "https://api.openalex.org/works"
 SELECT_FIELDS = (
     "id,doi,display_name,publication_year,type,authorships,primary_location,"
-    "cited_by_count,abstract_inverted_index,referenced_works"
+    "cited_by_count,abstract_inverted_index,referenced_works,ids,locations"
 )
-
-
-def is_work_id(identifier: str) -> bool:
-    return re.fullmatch(r"(?:https?://openalex\.org/)?W[0-9]+/?", identifier, re.I) is not None
 
 
 def doi_url(doi: str) -> str:
@@ -63,7 +60,14 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
         for authorship in work.get("authorships") or []
         if (author := authorship.get("author")) and author.get("display_name")
     ]
-    source = (work.get("primary_location") or {}).get("source") or {}
+    primary = work.get("primary_location") or {}
+    source = primary.get("source") or {}
+    identifiers = [
+        (work.get("doi"), False),
+        *((value, key.casefold() == "arxiv") for key, value in (work.get("ids") or {}).items()),
+        *((location.get(field), False) for location in [primary, *(work.get("locations") or [])]
+          if location for field in ("landing_page_url", "pdf_url")),
+    ]
     return Candidate(
         openalex_id=work["id"],
         doi=work.get("doi"),
@@ -75,6 +79,10 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
         cited_by_count=work.get("cited_by_count", 0),
         abstract=_rebuild_abstract(work.get("abstract_inverted_index")),
         referenced_works=work.get("referenced_works") or [],
+        preprint_ids=list(dict.fromkeys(
+            identifier for value, bare in identifiers
+            if isinstance(value, str) and (identifier := arxiv_id(value, allow_bare=bare))
+        )),
         found_by=[query] if query is not None else [],
         via=[f"search:{query}"] if query is not None else [],
         keywords=(work.get("keywords") or []) if query is not None else [],

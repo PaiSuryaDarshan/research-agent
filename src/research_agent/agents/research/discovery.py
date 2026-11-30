@@ -13,6 +13,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .abstracts import AbstractLookup
+from .dedup import deduplicate
 from .expansion import backward, forward
 from .feedback import feedback_queries
 from .models import AbstractSource, Candidate, DiscoveryStats, FoundationalPaper, normalize_doi, work_id
@@ -99,26 +100,6 @@ def _fill_abstracts(
     }
 
 
-def _merge_candidates(
-    candidates: dict[tuple[str, str], Candidate], results: Sequence[Candidate]
-) -> int:
-    initial_count = len(candidates)
-    for candidate in results:
-        key = candidate.dedup_key
-        if key not in candidates:
-            candidates[key] = candidate
-            continue
-        existing = candidates[key]
-        candidates[key] = existing.model_copy(update={
-            "found_by": list(dict.fromkeys([*existing.found_by, *candidate.found_by])),
-            "via": list(dict.fromkeys([*existing.via, *candidate.via])),
-            "referenced_works": list(dict.fromkeys([*existing.referenced_works, *candidate.referenced_works])),
-            "abstract": existing.abstract or candidate.abstract,
-            "abstract_source": existing.abstract_source if existing.abstract else candidate.abstract_source,
-        })
-    return len(candidates) - initial_count
-
-
 def _search_queries(
     client: OpenAlexClient,
     queries: Sequence[str],
@@ -151,7 +132,6 @@ def _collect(
     foundational_min: int | None,
     feedback_anchor: str | None,
 ) -> tuple[list[Candidate], DiscoveryStats]:
-    candidates: dict[tuple[str, str], Candidate] = {}
     hits: dict[str, int] = {}
     initial_calls = client.api_calls
     excluded_dois = {doi: client.resolve_doi(doi) for doi in sorted(dois)}
@@ -164,16 +144,20 @@ def _collect(
     if foundational_min is None:
         # Integer ceiling of six percent of eligible, pre-deduplication search hits.
         foundational_min = max(3, (6 * len(search_results) + 99) // 100)
-    _merge_candidates(candidates, search_results)
     today = datetime.now(UTC).date()
     references = backward(search_results, client, excluded_ids=excluded_ids) if expand else []
-    citers = forward(list(candidates.values()), client, top_k, today=today) if expand else []
+    if expand:
+        seeds, _ = deduplicate(search_results)
+        citers = forward(seeds, client, top_k, today=today)
+    else:
+        citers = []
     references = [work for work in references if work_id(work.openalex_id) not in excluded_ids and work.doi not in dois]
     citers = [work for work in citers if work_id(work.openalex_id) not in excluded_ids and work.doi not in dois]
-    backward_added = _merge_candidates(candidates, references)
-    forward_added = _merge_candidates(candidates, citers)
+    candidates, duplicates_merged = deduplicate([*search_results, *references, *citers])
+    # Attribute each surviving paper to the earliest discovery route that found it.
+    routes = Counter(work.via[0].split(":", 1)[0] for work in candidates if work.via)
     pool = rank_candidates(
-        list(candidates.values()), topic, [*queries, *extra_queries], today.year,
+        candidates, topic, [*queries, *extra_queries], today.year,
         max_candidates=None, foundational_min=foundational_min,
     )
     ranked = [work.model_copy() for work in cut_candidates(pool, max_candidates)]
@@ -184,9 +168,10 @@ def _collect(
         per_query_hits=hits,
         total_before_dedup=len(search_results) + len(references) + len(citers),
         total_after_dedup=len(candidates),
+        duplicates_merged=duplicates_merged,
         api_calls=client.api_calls - initial_calls,
-        backward_added=backward_added,
-        forward_added=forward_added,
+        backward_added=routes["ref_of"],
+        forward_added=routes["cites"],
         kept=len(ranked),
         foundational_min=foundational_min,
         foundational_count=len(foundational),

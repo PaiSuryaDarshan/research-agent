@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from research_agent.agents.research.abstracts import AbstractLookup
+from research_agent.agents.research.dedup import deduplicate
 from research_agent.agents.research.discovery import discover, save_run
 from research_agent.agents.research.expansion import backward, forward
 from research_agent.agents.research.feedback import feedback_queries
@@ -64,6 +65,7 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
         assert set(params["select"].split(",")) == {
             "id", "doi", "display_name", "publication_year", "type", "authorships",
             "primary_location", "cited_by_count", "abstract_inverted_index", "referenced_works", "keywords",
+            "ids", "locations",
         }
         results = (
             [work(1, doi="https://doi.org/10.1234/First"), work(3)]
@@ -85,6 +87,7 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
         "per_query_hits": {"first": 2, "second": 2},
         "total_before_dedup": 4,
         "total_after_dedup": 2,
+        "duplicates_merged": {"doi": 1, "openalex": 1, "arxiv": 0, "title": 0},
         "api_calls": 2,
         "backward_added": 0,
         "forward_added": 0,
@@ -221,6 +224,60 @@ def test_backward_batches_only_cocited_ids():
     assert batches == [shared[:50], shared[50:]]
     assert len(expanded) == 51
     assert all(item.via == ["ref_of:W1", "ref_of:W2"] for item in expanded)
+
+
+def test_title_dedup_matches_dairy_manure_versions_but_not_different_author():
+    first = candidate(
+        1, title="Dairy-Manure Derived Biochar Effectively Sorbs Lead and Atrazine",
+        year=2009, authors=["Jane Example"], doi="10.1234/early",
+    )
+    second = candidate(
+        2, title="DAIRY—MANURE derived biochar effectively sorbs lead and atrazine",
+        year=2010, authors=["Example, Jane"], doi="10.1234/later", cited_by_count=10,
+    )
+    other = candidate(
+        3, title=first.title, year=2010, authors=["Jane Different"], doi="10.1234/other",
+    )
+    merged, counts = deduplicate([first, second, other])
+    assert [item.openalex_id for item in merged] == [second.openalex_id, other.openalex_id]
+    assert merged[0].merged_ids == [first.openalex_id, first.doi]
+    assert counts == {"doi": 0, "openalex": 0, "arxiv": 0, "title": 1}
+
+
+@pytest.mark.parametrize("metadata", [
+    {"ids": {"arxiv": "2402.01234v3"}},
+    {"locations": [{"pdf_url": "https://arxiv.org/pdf/2402.01234v4.pdf"}]},
+])
+def test_discovery_keeps_journal_doi_over_arxiv_by_versionless_id(metadata):
+    preprint = work(1, doi="https://doi.org/10.48550/arXiv.2402.01234v2", cited_by_count=50)
+    journal = work(2, doi="doi: https://doi.org/10.1234/Journal", cited_by_count=3, **metadata)
+    with client(lambda _: httpx.Response(200, json={"results": [preprint, journal]})) as http:
+        works, stats = discover("Topic", ["query"], 10, client=OpenAlexClient(http, KEY),
+                                expand=False, fill_abstracts=False)
+    paper, = works
+    assert paper.doi == "10.1234/journal"
+    assert paper.preprint_ids == ["2402.01234"]
+    assert paper.merged_ids == [preprint["id"], "10.48550/arxiv.2402.01234v2"]
+    assert stats.duplicates_merged == {"doi": 0, "openalex": 0, "arxiv": 1, "title": 0}
+
+
+def test_ranking_unions_alias_edges_and_preserves_search_edge_origin():
+    inputs = [
+        candidate(1, doi="10.1234/landmark", referenced_works=["W9"]),
+        candidate(2, doi="10.1234/landmark", referenced_works=["W10"]),
+        candidate(3, doi="10.1234/citing", referenced_works=["W1", "W2"], via=["search:query"]),
+        candidate(4, doi="10.1234/citing", referenced_works=["W9"], via=["cites:W1"]),
+        candidate(5, referenced_works=["W2"], via=["search:query"]),
+        candidate(9),
+        candidate(10),
+    ]
+    merged, _ = deduplicate(inputs)
+    ranked = {item.openalex_id.rsplit("/", 1)[-1]: item
+              for item in rank_candidates(merged, "", [], 2026, foundational_min=2)}
+    assert ranked["W1"].referenced_works == ["W9", "W10"]
+    assert ranked["W1"].graph == 1 and ranked["W1"].foundational_count == 2
+    assert ranked["W9"].graph == 1 and ranked["W9"].foundational_count == 0
+    assert ranked["W10"].graph == pytest.approx(log1p(1) / log1p(2))
 
 
 def test_forward_queries_most_cited_seed_and_uses_date():

@@ -35,6 +35,9 @@ class Candidate(BaseModel):
     referenced_works: list[str]
     found_by: list[str]
     via: list[str] = Field(default_factory=list)
+    merged_ids: list[str] = Field(default_factory=list)
+    preprint_ids: list[str] = Field(default_factory=list)
+    search_referenced_works: list[str] | None = None
     graph: float = 0.0
     cites_per_year: float = 0.0
     recency: float = 0.0
@@ -67,6 +70,9 @@ class DiscoveryStats(BaseModel):
     per_query_hits: dict[str, int]
     total_before_dedup: int
     total_after_dedup: int
+    duplicates_merged: dict[str, int] = Field(default_factory=lambda: dict.fromkeys(
+        ("doi", "openalex", "arxiv", "title"), 0
+    ))
     api_calls: int
     backward_added: int = 0
     forward_added: int = 0
@@ -91,7 +97,11 @@ class DiscoveryStats(BaseModel):
 def normalize_doi(value: str | None) -> str | None:
     if value is None:
         return None
-    return re.sub(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", "", value.strip().lower()) or None
+    return re.sub(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)+", "", value.strip().lower()) or None
+
+
+def is_work_id(identifier: str) -> bool:
+    return re.fullmatch(r"(?:https?://openalex\.org/)?W[0-9]+/?", identifier, re.I) is not None
 
 
 def work_id(value: str) -> str:

@@ -16,6 +16,23 @@ def write_rows(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
+@pytest.mark.parametrize("alias", ["https://openalex.org/W2", "https://doi.org/10.1/old-version"])
+def test_recall_finds_reference_only_in_merged_ids(tmp_path: Path, alias: str):
+    (tmp_path / "run.json").write_text("{}", encoding="utf-8")
+    for name in ("candidates", "all_candidates", "screened"):
+        write_rows(tmp_path / f"{name}.jsonl", [{"openalex_id": "W9", "rank": 1, "merged_ids": [alias]}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works/W42":
+            return httpx.Response(200, json=api_work("W42", referenced_works=["W2"]))
+        return httpx.Response(200, json={"results": [api_work("W2", doi="10.1/old-version")]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        result, missed = measure_recall(tmp_path, "W42", OpenAlexClient(http, KEY))
+    assert result.recall_pool == result.recall_candidates == result.recall_kept == 1
+    assert missed == []
+
+
 def api_work(id_: str, **fields: object) -> dict:
     return {"id": f"https://openalex.org/{id_}", "display_name": f"Paper {id_}", **fields}
 

@@ -2,7 +2,8 @@ import re
 from collections.abc import Sequence
 from math import log1p
 
-from .models import Candidate, work_id
+from .dedup import search_references
+from .models import Candidate, is_work_id, work_id
 
 RANKING_WEIGHTS = {"graph": 0.35, "cites_per_year": 0.25, "recency": 0.15, "keyword": 0.25}
 STOPWORDS = frozenset(
@@ -19,13 +20,18 @@ def _terms(text: str) -> set[str]:
 def _citation_counts(candidates: Sequence[Candidate]) -> tuple[dict[str, int], dict[str, int]]:
     degrees = dict.fromkeys((work_id(candidate.openalex_id) for candidate in candidates), 0)
     search_counts = degrees.copy()
+    aliases = {id_: id_ for id_ in degrees}
+    for candidate in candidates:
+        for alias in candidate.merged_ids:
+            if is_work_id(alias):
+                aliases.setdefault(work_id(alias), work_id(candidate.openalex_id))
     for candidate in candidates:
         candidate_id = work_id(candidate.openalex_id)
-        search_hit = any(tag.startswith("search:") for tag in candidate.via)
-        for target in {work_id(reference) for reference in candidate.referenced_works} - {candidate_id}:
-            if target in degrees:
-                degrees[target] += 1
-                search_counts[target] += search_hit
+        targets = {aliases.get(work_id(reference)) for reference in candidate.referenced_works}
+        search_targets = {aliases.get(work_id(reference)) for reference in search_references(candidate)}
+        for target in targets - {None, candidate_id}:
+            degrees[target] += 1
+            search_counts[target] += target in search_targets
     return degrees, search_counts
 
 
