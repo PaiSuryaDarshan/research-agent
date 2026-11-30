@@ -8,7 +8,7 @@ from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.queries import QueryPlan, generate, normalize_query
+from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import measure_recall
 from .llm.lmstudio import LMStudioError, local_client
@@ -113,6 +113,8 @@ def _queries(args: argparse.Namespace) -> int:
 
 
 def _print_scope(plan: QueryPlan) -> None:
+    if plan.get("query_source") == "fallback":
+        print(FALLBACK_WARNING)
     print(f"Anchor: {plan['anchor'] or 'unavailable'}")
     print("Research questions")
     for number, question in enumerate(plan["questions"], start=1):

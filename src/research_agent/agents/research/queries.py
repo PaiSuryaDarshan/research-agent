@@ -3,7 +3,7 @@ import logging
 import re
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from research_agent.llm.lmstudio import LMStudioClient, local_client
 from .ranking import STOPWORDS
@@ -11,6 +11,10 @@ from .ranking import STOPWORDS
 logger = logging.getLogger(__name__)
 CACHE_PATH = Path("data/cache/queries.jsonl")
 SEED_LIMIT = 5
+FALLBACK_WARNING = (
+    "WARNING: query generation failed; only the topic is searched. "
+    "Add queries with `research-agent scope` before approving."
+)
 SYSTEM_PROMPT = (
     "You are an expert literature-search strategist. Write research questions that a rigorous "
     "review of the topic must answer. Return an anchor of 1 to 3 words naming the system or "
@@ -43,6 +47,7 @@ class QueryPlan(TypedDict):
     questions: list[str]
     queries: list[str]
     query_details: list[QueryDetail]
+    query_source: NotRequired[Literal["fallback"]]
 
 
 def normalize_query(text: str) -> str:
@@ -100,6 +105,8 @@ def _cached(path: Path, key: str, topic_query: str) -> QueryPlan | None:
             except ValueError:
                 continue
             if isinstance(row, dict) and row.get("key") == key:
+                if row.get("query_source") == "fallback":
+                    continue
                 questions = _strings(row.get("questions"))
                 queries = _strings(row.get("queries"))
                 anchor, details = row.get("anchor"), row.get("query_details")
@@ -163,4 +170,7 @@ def generate(
                 file.write((json.dumps({"key": key, **result}, ensure_ascii=False) + "\n").encode("utf-8"))
             return result
     logger.warning("Query generation did not produce a usable plan after two attempts. Using the topic alone.")
-    return {"anchor": anchor, "questions": questions, "queries": [topic_query], "query_details": fallback_details}
+    return {
+        "anchor": anchor, "questions": questions, "queries": [topic_query],
+        "query_details": fallback_details, "query_source": "fallback",
+    }

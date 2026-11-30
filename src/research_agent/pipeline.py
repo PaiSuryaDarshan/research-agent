@@ -13,7 +13,7 @@ import httpx
 
 from .agents.research.discovery import discover, save_run
 from .agents.research.openalex import OpenAlexError
-from .agents.research.queries import QueryPlan, generate, normalize_query
+from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
 from .agents.research.screening import screen_run
 from .llm.lmstudio import LMStudioError, local_client
 
@@ -60,6 +60,8 @@ def _show_scope_dialog(scope: dict) -> bool:
         f"Topic: {shortened(scope['topic'], 200)}",
         f"Anchor: {shortened(scope['anchor'] or 'unavailable', 120)}",
     ]
+    if scope.get("query_source") == "fallback":
+        lines.extend(("", FALLBACK_WARNING))
     for heading, key in (("Research questions", "questions"), ("Search queries", "queries")):
         lines.extend(("", heading))
         lines.extend(f"{i}. {shortened(item, 110)}" for i, item in enumerate(scope[key][:10], 1))
@@ -140,7 +142,8 @@ def _discover(folder: Path, state: dict) -> dict:
     queries = scope["queries"]
     candidates, stats = discover(
         topic, queries, options["max_per_query"],
-        max_candidates=options["max_candidates"], feedback_anchor=scope["anchor"],
+        max_candidates=options["max_candidates"],
+        feedback_anchor=None if scope.get("query_source") == "fallback" else scope["anchor"],
     )
     discovery_folder = save_run(
         topic, queries, options["max_per_query"], candidates, stats,
@@ -260,6 +263,7 @@ class Pipeline:
             before["questions"], label="Question", remove=remove_questions, add=add_questions,
         )
         after: QueryPlan = {
+            **before,
             "anchor": before["anchor"] if anchor is None else _edit_text(anchor, "Anchor"),
             "questions": [text for _, text in questions],
             "queries": [text for _, text in queries],
@@ -269,9 +273,12 @@ class Pipeline:
                 for number, text in queries
             ],
         }
+        if after["queries"] != before["queries"]:
+            after.pop("query_source", None)
         changes = {
-            key: {"before": before[key], "after": after[key]}
-            for key in ("anchor", "questions", "queries", "query_details") if before[key] != after[key]
+            key: {"before": before.get(key), "after": after.get(key)}
+            for key in ("anchor", "questions", "queries", "query_details", "query_source")
+            if before.get(key) != after.get(key)
         }
         if changes:
             _write_json(self.folder / "scope.json", after)
