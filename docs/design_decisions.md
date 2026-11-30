@@ -228,3 +228,15 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Why:** search is the one open-ended stage, so it's where autonomy can pay off. A 9B model is unlikely to plan searches well, so building it before stronger models are available would mostly measure the model.
 - **Rejected:** a fully autonomous research agent end to end (see `why_agentic_workflow.md`); building it on Qwen first
 - **Date:** 2026-11-30
+
+### D-054 — Screen up to 1000 candidates; a second cut comes before full texts (replaces the top-300 cap in D-031)
+- **Decision:** discovery keeps the top 1000 ranked candidates (plus foundational papers and new-preprint slots) for screening. A second, stricter cut after screening decides which papers are read in full; it is designed together with full-text fetching and the gap check.
+- **Why:** on the MOF topic, ranking cut 48–58% of the reference reviews' papers at cap 300. Raising the cap to 1000 roughly doubled candidate recall (18% → 39%, 22% → 46%). Screening is local, so the cost is GPU minutes (about 13 instead of 4), not money. Full-text reading can't scale to 1000 papers, hence the second cut.
+- **Rejected:** cap 500 (recovers only 8–9 points); keeping 300 and relying on better ranking alone (ranking is being improved separately and measured)
+- **Date:** 2026-11-30
+
+### D-055 — No separate ChemRxiv or other preprint-server search for now (applies D-051)
+- **Decision:** don't add dedicated searches for ChemRxiv, SSRN, Research Square, HAL or other repositories. Re-check with the `preprints` command on new topics.
+- **Why:** on the MOF topic, OpenAlex alone returned 111 ChemRxiv papers and hundreds from other repositories, so it already covers them. arXiv added only 3–4 references to the pool there, so its value is re-checked on an arXiv-heavy topic before any further sources are added.
+- **Rejected:** adding every preprint server now
+- **Date:** 2026-11-30

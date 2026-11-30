@@ -25,6 +25,7 @@ A science research agent: give Hermes a topic and get a rigorous ~6-page review 
    - 6c. Error messages that state the next command; timing and tokens per step recorded in the run (D-048)
    - 6d. Measurements on the MOF topic: arXiv on vs off; cap 300 / 500 / 1000; every missed reference attributed to the stage that lost it; count of ChemRxiv and other preprint DOIs already reaching us through OpenAlex (D-051)
    - 6e. Docs: this plan, decisions D-047 to D-053, `why_agentic_workflow.md`, README link
+   - 6f. Cap 1000 for screening (D-054); ranking experiment on saved pools; arXiv re-check on the interatomic-potentials topic; evaluator input fix
 7. Screening test set (D-053): a tool samples ~100 papers from past runs; I label include/exclude (~1 hour); `research-agent eval-screening` scores precision and recall per setup (9B Q4 vs Q8, Med vs Ultra effort, 27B). Decides the screening model and quantisation.
 8. Full texts: open-access PDFs plus a drop folder for the rest, downloaded in parallel → MinerU only (D-049) → sections with DOI / page / section ids
 9. Evidence ledger: schema → local per-paper extraction (strict format + verbatim quote) → checks with one retry on the exact failure (quote not verbatim, number or unit not matching the parsed table), then flagged
