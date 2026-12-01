@@ -4,7 +4,9 @@ from pathlib import Path
 import httpx
 import pytest
 
-from research_agent.agents.research.queries import generate
+from research_agent.agents.research.arxiv import ArxivClient
+from research_agent.agents.research.discovery import discover
+from research_agent.agents.research.queries import arxiv_phrases, generate
 from research_agent.cli import main
 from research_agent.llm.lmstudio import LMStudioClient
 
@@ -22,9 +24,9 @@ SUGGESTIONS = [
 ]
 
 
-def model_response(queries: list[str], anchor: str = "biomass pyrolysis") -> httpx.Response:
+def model_response(queries: list[str], anchor: str = "biomass pyrolysis", **extra) -> httpx.Response:
     return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
-        "anchor": anchor, "questions": QUESTIONS, "queries": queries,
+        "anchor": anchor, "questions": QUESTIONS, "queries": queries, **extra,
     })}}]})
 
 
@@ -62,6 +64,40 @@ def test_generation_filters_and_caches(tmp_path: Path):
     ]
     assert [row["branch"] for row in result["query_details"]] == ["topic", "free-form", "free-form", "free-form"]
     assert [row["anchor_appended"] for row in result["query_details"]] == [False, True, False, True]
+
+
+@pytest.mark.parametrize(("suggested", "expected"), [
+    (None, None),
+    (["not grounded"], None),
+    (["kinetic"], None),
+    (["kinetic modelling of biomass pyrolysis"], None),
+    (["biomass pyrolysis"] * 4, None),
+    (["kinetic modelling", "biomass pyrolysis"], 'all:"kinetic modelling" AND all:"biomass pyrolysis"'),
+])
+def test_generated_arxiv_phrases_or_keyword_fallback(tmp_path, monkeypatch, suggested, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+    extra = {} if suggested is None else {"phrases": [suggested, [], [], [], [], []]}
+    sent = []
+
+    def handler(request):
+        if request.url.host == "localhost":
+            return model_response(SUGGESTIONS[:5], **extra)
+        sent.append(request.url.params["search_query"])
+        return httpx.Response(200, content=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        model = LMStudioClient(http, "http://localhost:1234", "qwen")
+        path = tmp_path / "queries.jsonl"
+        plan = generate(TOPIC, client=model, cache_path=path)
+        assert generate(TOPIC, client=model, cache_path=path) == plan
+        query = plan["queries"][0]
+        phrases = arxiv_phrases(TOPIC, plan)
+        assert plan["query_details"][0].get("phrases", ()) == phrases.get(query, ())
+        discover(TOPIC, [query], 50, sources=("arxiv",), fill_abstracts=False,
+                 arxiv_client=ArxivClient(http, wait=lambda _: None), arxiv_query_phrases=phrases)
+    expected = expected or "all:modelling AND all:pyrolysis AND all:kinetic"
+    assert sent[0].startswith(f"({expected}) AND (cat:")
 
 
 def test_generation_retries_then_warns_and_falls_back(tmp_path: Path, caplog):

@@ -22,7 +22,10 @@ SYSTEM_PROMPT = (
     "queries, each covering a different aspect of the topic. Prefer concrete techniques and named "
     "models over general phrases. Use 3 to 10 words per query, "
     "including the anchor when useful. Do not repeat the topic verbatim or use Boolean "
-    "operators, quotes, or years. Return only the JSON object."
+    "operators, quotes, or years. Optionally return phrases as six lists in order: one for "
+    "the topic, then one for each proposed query. In each list give up to three exact "
+    "technical phrases of two to four words from that query, the topic, or the scope "
+    "questions or anchor. Use an empty list if none fit. Return only the JSON object."
 )
 SCHEMA = {
     "type": "object",
@@ -30,6 +33,9 @@ SCHEMA = {
         "anchor": {"type": "string"},
         "questions": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 5},
         "queries": {"type": "array", "items": {"type": "string"}, "minItems": 5, "maxItems": 5},
+        "phrases": {"type": "array", "minItems": 6, "maxItems": 6, "items": {
+            "type": "array", "maxItems": 3, "items": {"type": "string"},
+        }},
     },
     "required": ["anchor", "questions", "queries"],
     "additionalProperties": False,
@@ -40,6 +46,7 @@ class QueryDetail(TypedDict):
     query: str
     branch: str
     anchor_appended: bool
+    phrases: NotRequired[list[str]]
 
 
 class QueryPlan(TypedDict):
@@ -52,6 +59,29 @@ class QueryPlan(TypedDict):
 
 def normalize_query(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.lower()))
+
+
+def validated_phrases(value: object, *sources: str) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 3:
+        return []
+    texts = [f" {normalize_query(source)} " for source in sources]
+    phrases = []
+    for item in value:
+        phrase = normalize_query(item) if isinstance(item, str) else ""
+        if not 2 <= len(phrase.split()) <= 4 or not any(f" {phrase} " in text for text in texts):
+            return []
+        phrases.append(phrase)
+    return list(dict.fromkeys(phrases))
+
+
+def arxiv_phrases(topic: str, plan: QueryPlan) -> dict[str, list[str]]:
+    context = (topic, plan["anchor"] or "", *plan["questions"])
+    return {
+        detail["query"]: phrases
+        for detail in plan["query_details"]
+        if detail["query"] in plan["queries"]
+        and (phrases := validated_phrases(detail.get("phrases"), detail["query"], *context))
+    }
 
 
 def prepare_query(suggestion: str, anchor: str, earlier: list[set[str]]) -> tuple[str, bool] | None:
@@ -79,10 +109,17 @@ def _prepare(suggestion: str, anchor: str, earlier: list[set[str]]) -> tuple[str
     return query, appended
 
 
-def _select(topic_query: str, anchor: str, suggestions: object, rejected: list[dict]) -> list[QueryDetail]:
+def _select(topic_query: str, anchor: str, suggestions: object, rejected: list[dict],
+            phrase_lists: object = None, questions: list[str] | None = None) -> list[QueryDetail]:
     selected: list[QueryDetail] = [{"query": topic_query, "branch": "topic", "anchor_appended": False}]
     if not isinstance(suggestions, list):
         return selected
+    if isinstance(phrase_lists, list) and len(phrase_lists) == len(suggestions) + 1:
+        context = (topic_query, anchor, *(questions or []))
+        if phrases := validated_phrases(phrase_lists[0], *context):
+            selected[0]["phrases"] = phrases
+    else:
+        phrase_lists = None
     earlier = [set(topic_query.split())]
     for index, suggestion in enumerate(suggestions):
         if index >= SEED_LIMIT or len(selected) == SEED_LIMIT:
@@ -94,6 +131,8 @@ def _select(topic_query: str, anchor: str, suggestions: object, rejected: list[d
             continue
         query, appended = prepared
         selected.append({"query": query, "branch": "free-form", "anchor_appended": appended})
+        if phrase_lists is not None and (phrases := validated_phrases(phrase_lists[index + 1], query, *context)):
+            selected[-1]["phrases"] = phrases
         earlier.append(set(query.split()))
     return selected
 
@@ -202,7 +241,7 @@ def generate(
             write_diagnostics(attempts, "retrying")
             continue
         anchor = proposed_anchor
-        details = _select(topic_query, anchor, response.get("queries"), rejected)
+        details = _select(topic_query, anchor, response.get("queries"), rejected, response.get("phrases"), questions)
         if len(details) >= 4 and len(questions) >= 4:
             result: QueryPlan = {
                 "anchor": anchor, "questions": questions,

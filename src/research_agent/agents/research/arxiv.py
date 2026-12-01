@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from time import monotonic, sleep
@@ -14,28 +14,18 @@ from .ranking import STOPWORDS
 
 API_URL = "https://export.arxiv.org/api/query"
 ARXIV_CATEGORIES = ("physics.chem-ph", "physics.comp-ph", "cond-mat.mtrl-sci", "cond-mat.soft", "cs.LG")
-_TECHNICAL_PHRASES = (
-    "machine learned interatomic potentials", "gaussian approximation potentials",
-    "gaussian approximation potential", "machine learned potentials", "neural network potentials",
-    "interatomic potentials", "interatomic potential", "molecular dynamics",
-    "active learning", "deep learning", "energy conservation", "density functional theory",
-    "metal organic frameworks", "carbon capture", "solid state battery",
-)
 NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 logger = logging.getLogger(__name__)
 
 
-def _search_terms(query: str) -> list[str]:
+def _search_terms(query: str, phrases: Sequence[str]) -> list[str]:
     words = normalize_query(query).split()
     # Saved MLIP queries may already contain this suffix after being normalized.
     if words and words[-1] in {"mlip", "mlips"}:
         words.pop()
     remaining = " " + " ".join(words) + " "
-    phrases = []
-    for phrase in _TECHNICAL_PHRASES:
-        if f" {phrase} " in remaining:
-            phrases.append(phrase)
-            remaining = remaining.replace(f" {phrase} ", " ")
+    for phrase in phrases:
+        remaining = remaining.replace(f" {phrase} ", " ")
     content = dict.fromkeys(
         word for word in remaining.split()
         if len(word) > 2 and word not in STOPWORDS and word != "versus"
@@ -104,8 +94,8 @@ class ArxivClient:
         self.calls = 0
         self.failures = 0
 
-    def search(self, query: str, max_results: int = 50) -> list[ArxivHit]:
-        terms = _search_terms(query)
+    def search(self, query: str, max_results: int = 50, *, phrases: Sequence[str] = ()) -> list[ArxivHit]:
+        terms = _search_terms(query, phrases)
         if not terms or max_results <= 0:
             return []
         limit = min(max_results, 50)

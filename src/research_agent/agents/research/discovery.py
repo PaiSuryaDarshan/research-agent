@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from os import getenv
@@ -24,7 +24,7 @@ from .models import (
     SearchSource, normalize_doi, work_id,
 )
 from .openalex import OpenAlexClient, OpenAlexError, is_work_id, openalex_key
-from .queries import QueryDetail
+from .queries import QueryDetail, validated_phrases
 from .ranking import RANKING_WEIGHTS, cut_candidates, rank_candidates
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ def discover(
     feedback_anchor: str | None = None,
     sources: Sequence[SearchSource] = DEFAULT_SOURCES,
     arxiv_client: ArxivClient | None = None,
+    arxiv_query_phrases: Mapping[str, Sequence[str]] | None = None,
     new_preprint_slots: int = 15,
 ) -> tuple[list[Candidate], DiscoveryStats]:
     queries = list(queries) or [topic]
@@ -86,6 +87,7 @@ def discover(
         ranked, stats = _collect(
             client, topic, queries, max_per_query, expand, top_k, max_candidates, excluded_ids, dois,
             foundational_min, feedback_anchor, "openalex" in sources, arxiv_client, new_preprint_slots,
+            arxiv_query_phrases or {},
         )
 
     stats.s2_key_found = bool(s2_key)
@@ -203,6 +205,7 @@ def _collect(
     search_openalex: bool,
     arxiv: ArxivClient | None,
     new_preprint_slots: int,
+    arxiv_query_phrases: Mapping[str, Sequence[str]],
 ) -> tuple[list[Candidate], DiscoveryStats]:
     hits: dict[str, int] = {}
     initial_calls = client.api_calls if client else 0
@@ -221,8 +224,10 @@ def _collect(
     arxiv_hits: dict[str, int] = {}
     preprints = []
     if arxiv is not None:
+        phrases_by_query = dict(arxiv_query_phrases)
+        phrases_by_query.update((item.query, validated_phrases([item.term], item.query)) for item in feedback)
         for query in [*queries, *extra_queries]:
-            results = arxiv.search(query, max_per_query)
+            results = arxiv.search(query, max_per_query, phrases=phrases_by_query.get(query, ()))
             arxiv_hits[query] = arxiv_hits.get(query, 0) + len(results)
             preprints.extend((query, hit) for hit in results if not {hit.doi, hit.journal_doi} & dois)
     arxiv_results, arxiv_matched, mapping_failures = _map_preprints(preprints, client, excluded_ids, dois)

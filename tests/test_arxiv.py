@@ -92,7 +92,10 @@ def test_arxiv_phrases_categories_and_top_50():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         arxiv = ArxivClient(http)
-        hits = arxiv.search("active learning workflow for training interatomic potentials MLIPs", 100)
+        hits = arxiv.search(
+            "active learning workflow for training interatomic potentials MLIPs", 100,
+            phrases=["interatomic potentials", "active learning"],
+        )
     assert [hit.title for hit in hits] == [f"Paper {i}" for i in range(50)]
     assert arxiv.calls == 1
 
@@ -107,12 +110,27 @@ def test_arxiv_empty_feed_relaxes_shortest_term_once():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         arxiv = ArxivClient(http, clock=clock.read, wait=clock.wait)
-        assert arxiv.search("interatomic potentials for molecular dynamics drift") == []
+        assert arxiv.search(
+            "interatomic potentials for molecular dynamics drift",
+            phrases=["interatomic potentials", "molecular dynamics"],
+        ) == []
     assert requests == [
         (0, '(all:"interatomic potentials" AND all:"molecular dynamics" AND all:drift'),
         (3, '(all:"interatomic potentials" AND all:"molecular dynamics"'),
     ]
     assert arxiv.failures == 0
+
+
+def test_arxiv_does_not_infer_phrases_from_a_fixed_vocabulary():
+    queries = []
+
+    def handler(request):
+        queries.append(request.url.params["search_query"])
+        return httpx.Response(200, content=atom(entry("2401.12345", "Test paper")))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        ArxivClient(http).search("Interatomic potentials for molecular dynamics MLIPs")
+    assert queries[0].startswith("(all:interatomic AND all:potentials AND all:molecular) AND (cat:")
 
 
 def test_discovery_maps_dois_and_reserves_recent_unmatched_paper(tmp_path):

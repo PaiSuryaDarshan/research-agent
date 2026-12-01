@@ -20,7 +20,8 @@ def stages(tmp_path, monkeypatch):
         "questions": ["Which materials work?"],
         "queries": ["carbon capture sorbents"],
         "query_details": [
-            {"query": "carbon capture sorbents", "branch": "materials", "anchor_appended": False},
+            {"query": "carbon capture sorbents", "branch": "materials", "anchor_appended": False,
+             "phrases": ["capture sorbents"]},
         ],
     }
 
@@ -62,7 +63,8 @@ def test_new_run_opens_popup_once_after_saving_scope(stages):
         assert state["status"] == "awaiting_approval"
         assert state["step_order"] == ["queries", "approve_scope", "discover", "screen"]
         assert state["steps"]["queries"]["status"] == "done"
-        assert (folder / "scope.json").is_file()
+        saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
+        assert saved["query_details"][0]["phrases"] == ["capture sorbents"]
         assert scope["queries"] == ["carbon capture sorbents"]
         stages.discover.assert_not_called()
         return True
@@ -93,6 +95,7 @@ def test_resume_opens_popup_and_reuses_options(stages, capsys):
     assert stages.generate.call_args.kwargs["client"].model == "fake-qwen"
     stages.discover.assert_called_once_with(
         "Capture", ["carbon capture sorbents"], 12, max_candidates=9, feedback_anchor="carbon capture",
+        arxiv_query_phrases={"carbon capture sorbents": ["capture sorbents"]},
         sources=("openalex", "arxiv"),
     )
     assert stages.save_run.call_args.kwargs["runs_dir"] == folder

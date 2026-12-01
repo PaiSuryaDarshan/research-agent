@@ -10,7 +10,7 @@ from dotenv import dotenv_values
 from .agents.research.discovery import discover, save_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
+from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
 from .benchmark_tools.preprints import count_preprints
@@ -103,6 +103,7 @@ def _discover(args: argparse.Namespace) -> int:
             exclude=args.exclude,
             foundational_min=args.foundational_min,
             feedback_anchor=plan["anchor"],
+            arxiv_query_phrases=arxiv_phrases(args.topic, plan),
             sources=("openalex",) if args.no_arxiv else DEFAULT_SOURCES,
         )
         folder = save_run(

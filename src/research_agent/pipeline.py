@@ -16,7 +16,7 @@ import httpx
 from .agents.research.discovery import discover, save_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexError
-from .agents.research.queries import FALLBACK_WARNING, QueryPlan, generate, normalize_query
+from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .llm.lmstudio import LMStudioClient, LMStudioError, local_client
 
@@ -152,6 +152,8 @@ def _scope_digest(topic: str, scope: QueryPlan) -> str:
     reviewed = [topic, scope["anchor"], scope["questions"], scope["queries"]]
     if scope.get("query_source") == "fallback":
         reviewed.append("fallback")
+    if phrases := arxiv_phrases(topic, scope):
+        reviewed.append(phrases)
     return sha256(json.dumps(reviewed).encode("utf-8")).hexdigest()
 
 
@@ -196,6 +198,7 @@ def _discover(folder: Path, state: dict) -> dict:
         topic, queries, options["max_per_query"],
         max_candidates=options["max_candidates"],
         feedback_anchor=None if scope.get("query_source") == "fallback" else scope["anchor"],
+        arxiv_query_phrases=arxiv_phrases(topic, scope),
         sources=("openalex",) if options.get("no_arxiv", False) else DEFAULT_SOURCES,
     )
     discovery_folder = save_run(
