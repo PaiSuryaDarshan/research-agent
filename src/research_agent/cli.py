@@ -15,7 +15,10 @@ from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
 from .benchmark_tools.preprints import count_preprints
 from .benchmark_tools.rank_experiment import CAPS, experiment, load_pool, optional_embeddings
-from .benchmark_tools.screening import evaluate_screening, sample_screening
+from .benchmark_tools.screening import (
+    DEFAULT_LABELS, LabelError, evaluate_screening, evaluate_setup, sample_screening,
+    screening_report, setup_labels, setup_summary,
+)
 from .llm.lmstudio import LMStudioError, local_client
 from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed
 
@@ -448,6 +451,8 @@ def _screening_sample(args: argparse.Namespace) -> int:
 def _eval_screening(args: argparse.Namespace) -> int:
     if not args.labels.is_file():
         return _error("Label CSV not found.", "research-agent eval-screening --help")
+    if args.setup is not None or args.recorded is not None or args.reasoning is not None:
+        return _eval_screening_setup(args)
     try:
         with local_client(model=args.model) as client:
             result, false_excludes = evaluate_screening(args.labels, client, label=args.label)
@@ -456,6 +461,8 @@ def _eval_screening(args: argparse.Namespace) -> int:
         if args.label:
             flags += f" --label {_quote(args.label)}"
         return _error(error, _folder_command("eval-screening", args.labels, flags=flags))
+    except LabelError as error:
+        return _error(error, f"Fill every label in {args.labels} with include or exclude, then rerun.")
     except (OSError, ValueError, KeyError, TypeError) as error:
         return _error(f"Could not evaluate screening: {error}", "research-agent eval-screening --help")
     _print_paper_line(f"Evaluation: {result['label']} | Model: {result['model']}")
@@ -469,6 +476,46 @@ def _eval_screening(args: argparse.Namespace) -> int:
         print("None.")
     for paper_id, reason in false_excludes:
         _print_paper_line(f"{paper_id} | {reason}")
+    return 0
+
+
+def _eval_screening_setup(args: argparse.Namespace) -> int:
+    if not args.setup or args.label:
+        return _error("Use --setup for setup scoring, without --label.", "research-agent eval-screening --help")
+    recorded = args.recorded is not None
+    if recorded and (args.model is not None or args.reasoning is not None):
+        return _error("--recorded cannot be combined with --model or --reasoning.", "research-agent eval-screening --help")
+    if (args.setup == "recorded") != recorded:
+        return _error("--setup recorded and --recorded must be used together.", "research-agent eval-screening --help")
+    try:
+        papers, inputs = setup_labels(args.labels, live=not recorded)
+        if recorded:
+            result = evaluate_setup(papers, args.setup, recorded=args.recorded)
+        else:
+            reasoning = args.reasoning or "off"
+            with local_client(model=args.model, reasoning=reasoning == "on") as client:
+                result = evaluate_setup(papers, args.setup, inputs=inputs, client=client, reasoning=reasoning)
+    except LabelError as error:
+        return _error(error, f"Fill every label in {args.labels} with include or exclude, then rerun.")
+    except LMStudioError as error:
+        flags = f" --setup {args.setup} --reasoning {reasoning}"
+        if args.model:
+            flags += f" --model {_quote(args.model)}"
+        return _error(error, _folder_command("eval-screening", args.labels, flags=flags))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Could not evaluate screening: {error}", "research-agent eval-screening --help")
+    for line in setup_summary(result):
+        _print_paper_line(line)
+    return 0
+
+
+def _screening_report() -> int:
+    try:
+        lines = list(screening_report())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return _error(f"Could not read screening results: {error}", "research-agent screening-report --help")
+    for line in lines:
+        print(line)
     return 0
 
 
@@ -546,9 +593,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     sample.add_argument("--seed", type=int, default=1, help="Sampling seed (default: 1).")
     sample.add_argument("--out", required=True, type=Path, metavar="CSV", help="New CSV under benchmark/screening.")
     evaluation = commands.add_parser("eval-screening", help="Evaluate screening against labelled papers.")
-    evaluation.add_argument("labels", type=Path, metavar="LABELS.csv", help="CSV with include or exclude labels.")
+    evaluation.add_argument("labels", nargs="?", default=DEFAULT_LABELS, type=Path, metavar="LABELS.csv",
+                            help="CSV with include or exclude labels (default: data/screening/labels_v1.csv).")
     evaluation.add_argument("--model", metavar="ID", help="LM Studio model ID (default: configured model).")
-    evaluation.add_argument("--label", metavar="NAME", help="Evaluation name (default: CSV stem).")
+    evaluation.add_argument("--label", metavar="NAME", help="Legacy evaluation name (default: CSV stem).")
+    evaluation.add_argument("--setup", metavar="NAME", help="Save a fresh setup result under data/screening/results.")
+    evaluation.add_argument("--reasoning", choices=("on", "off"), help="Setup reasoning setting (default: off).")
+    evaluation.add_argument("--recorded", type=Path, metavar="DECISIONS.csv", help="Score saved decisions without a model.")
+    commands.add_parser("screening-report", help="Print the Step 7 setup comparison as a Markdown table.")
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(arguments)
     if args.command in {"discover", "queries"}:
@@ -580,6 +632,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _screening_sample(args)
     if args.command == "eval-screening":
         return _eval_screening(args)
+    if args.command == "screening-report":
+        return _screening_report()
     if args.approve and args.resume is None:
         run.error("--approve requires --resume")
     if args.resume is not None:

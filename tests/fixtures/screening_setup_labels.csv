@@ -1,0 +1,5 @@
+paper_id,doi,title,year,venue,abstract,topic,research_questions,queries,criteria,paper_type,abstract_source,label,note
+P1,,Unsure paper,,,,biochar adsorption heavy metals,[],[],,,none,include,title only; checked DOI
+P2,,Excluded paper,,,Fixture abstract,biochar adsorption of heavy metals,[],[],,,openalex,include,
+P3,,Invalid response paper,,,Fixture abstract,pyrolysis temperature effects on biochar heavy metal adsorption,[],[],,,openalex,exclude,
+P4,,Clearly off-topic paper,,,,Unmapped fixture,[],[],,,none,exclude,title only

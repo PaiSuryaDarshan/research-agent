@@ -75,7 +75,6 @@ def labelled_csv(path):
     cases = [
         ("include", "include"), ("unsure", "include"), ("exclude", "include"),
         ("include", "exclude"), ("unsure", "exclude"), ("exclude", "exclude"),
-        ("not_called", ""),
     ]
     with path.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=LABEL_FIELDS)
@@ -128,10 +127,11 @@ def test_evaluation_metrics_model_cache_and_public_results(tmp_path, monkeypatch
     assert "| labels | configured |" in table
 
 
-def test_invalid_label_fails_before_any_model_call(tmp_path):
+@pytest.mark.parametrize("invalid", ["", "unsure"])
+def test_invalid_label_fails_before_any_model_call(tmp_path, invalid):
     labels = tmp_path / "labels.csv"
     labelled_csv(labels)
-    labels.write_text(labels.read_text(encoding="utf-8").replace(",include,,exclude", ",unsure,,exclude", 1),
+    labels.write_text(labels.read_text(encoding="utf-8").replace(",include,,exclude", f",{invalid},,exclude", 1),
                       encoding="utf-8")
     fake = FakeModel("fake")
     with pytest.raises(ValueError, match="label must be include or exclude"):

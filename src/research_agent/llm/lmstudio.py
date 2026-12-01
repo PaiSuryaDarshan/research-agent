@@ -20,7 +20,7 @@ class LMStudioError(Exception):
 
 
 @contextmanager
-def local_client(*, model: str | None = None) -> Iterator["LMStudioClient"]:
+def local_client(*, model: str | None = None, reasoning: bool | None = None) -> Iterator["LMStudioClient"]:
     settings = dotenv_values(Path(".env"), interpolate=False)
     base = settings.get("LMSTUDIO_BASE_URL") or getenv("LMSTUDIO_BASE_URL") or "http://localhost:1234"
     model = model or settings.get("LMSTUDIO_MODEL") or getenv("LMSTUDIO_MODEL")
@@ -34,16 +34,20 @@ def local_client(*, model: str | None = None) -> Iterator["LMStudioClient"]:
     if not valid:
         raise LMStudioError("Set LMSTUDIO_BASE_URL to the local server URL without credentials or query parameters.")
     with httpx.Client(trust_env=False) as http:
-        yield LMStudioClient(http, base, model)
+        yield LMStudioClient(http, base, model, reasoning=reasoning)
 
 
 class LMStudioClient:
-    def __init__(self, client: httpx.Client, base_url: str, model: str) -> None:
+    def __init__(
+        self, client: httpx.Client, base_url: str, model: str, *, reasoning: bool | None = None,
+    ) -> None:
         self._client = client
         base = base_url.rstrip("/")
         self._url = base + ("/v1" if not urlsplit(base).path else "") + "/chat/completions"
         self._models_url = base.removesuffix("/v1") + "/api/v0/models"
+        self._loaded_models_url = base.removesuffix("/v1") + "/api/v1/models"
         self.model = model
+        self.reasoning = reasoning
         self.tokens_in = 0
         self.tokens_out = 0
         self.total_tokens_in = 0
@@ -68,6 +72,23 @@ class LMStudioClient:
             pass
         return "unavailable"
 
+    def loaded_model_info(self) -> dict[str, str | int | None]:
+        try:
+            response = self._client.get(self._loaded_models_url, timeout=5, follow_redirects=False)
+            if response.is_success:
+                for model in response.json()["models"]:
+                    for instance in model["loaded_instances"]:
+                        context = instance["config"].get("context_length")
+                        if instance["id"] == self.model and type(context) is int and context > 0:
+                            return {
+                                "id": instance["id"], "context_length": context,
+                                "model_key": model["key"],
+                                "quantization": (model.get("quantization") or {}).get("name"),
+                            }
+        except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
+            pass
+        raise LMStudioError("LM Studio did not report a loaded instance with the requested model ID and context length.")
+
     def chat_json(self, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
         self.tokens_in = self.tokens_out = 0
         self.last_chat_responses = []
@@ -75,14 +96,16 @@ class LMStudioClient:
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": self.reasoning is True},
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {"name": "response", "strict": True, "schema": schema},
             },
         }
-        for _ in range(2):
+        if self.reasoning is not True:
+            payload["reasoning_effort"] = "none"
+        attempts = 2 if self.reasoning is None else 1
+        for _ in range(attempts):
             response = self._request(payload)
             try:
                 body = response.json()
@@ -95,7 +118,8 @@ class LMStudioClient:
                     return result
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 continue
-        return {"error": "LM Studio returned invalid JSON after a retry."}
+        message = "LM Studio returned invalid JSON"
+        return {"error": message + (" after a retry." if attempts == 2 else ".")}
 
     def _request(self, payload: dict[str, Any]) -> httpx.Response:
         for _ in range(2):
