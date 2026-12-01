@@ -54,7 +54,15 @@ The sample has 7 topic strings; the three biochar–heavy-metal variants are rep
 
 ## Integrity rules
 - Labels are frozen once `eval-screening` first runs. Any label changed after seeing model decisions keeps its old value in `note`, with `changed after eval` and the reason, and the results are reported both ways.
-- The setups compared are fixed in advance: Qwen 9B Q4, Q6 and Q8 with reasoning off; Q6 with reasoning on; 27B.
+- The setups compared are fixed in advance (amended 2026-12-01, before any eval run):
+  1. `recorded`: the decisions saved when these papers were first screened (no new model call)
+  2. Qwen 3.5 9B Q6_K, reasoning off (current production)
+  3. Qwen 3.5 9B Q8_0, reasoning off
+  4. Qwen 3.8 27B IQ3_XXS, reasoning off
+  5. Ternary Bonsai 2.5 27B (PrismML, ternary, based on Qwen 3.8 27B, ~5.9 GB), reasoning off
+  6. Qwen 3.5 9B Q6_K, reasoning on
+- Setups 4 and 5 compare two compressions of the same base model.
+- A setup that won't load or run locally is reported as "not run", with the reason, and no other model is substituted after the fact.
 
 ## Known limits
 - 56% of the sample is one topic (biomass kinetics); newer topics (MLIPs, solid-state batteries) aren't in it. Results are indicative for those topics. If the decision is close, v2 samples evenly per topic.
