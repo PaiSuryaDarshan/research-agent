@@ -5,12 +5,12 @@ A science research agent: give Hermes a topic and get a rigorous ~6-page review 
 ## Current state
 | What works | Where |
 |---|---|
-| Hermes + Qwen 3.5 9B in LM Studio, driving the pipeline through the research-agent skill (installed as a junction to `hermes_skill/research-agent/`) | local PC |
-| `research-agent run`: queries → scope approval (desktop pop-up) → discover → screen, on a resumable state machine | `src/research_agent/pipeline.py`, `cli.py` |
-| `scope` (safe query edits), `status` | `cli.py` |
-| Discovery: OpenAlex + arXiv, one-hop citation expansion, de-duplication (DOI, OpenAlex id, arXiv id, title + first author), ranking with foundational papers and new-preprint slots | `agents/research/` |
-| Screening: local Qwen, one call per paper, keep if unsure | `agents/research/screening.py` |
-| Recall test against a reference review, with leakage guard | `benchmark_tools/recall.py` |
+| Hermes + Qwen 3.5 9B in LM Studio, driving the pipeline through the research-agent skill (installed as a junction to `hermes_skill/research-agent/`); bundled arxiv Hermes skill disabled | local PC |
+| `research-agent run`: queries → scope approval (desktop pop-up, opened by `run` itself) → discover → screen, on a resumable state machine | `src/research_agent/pipeline.py`, `cli.py` |
+| `scope` (safe query edits), `status`; errors and Cancel end with a `Next:` command | `cli.py` |
+| Discovery: OpenAlex + arXiv (arXiv phrases from query generation), one-hop citation expansion, de-duplication (DOI, OpenAlex id, arXiv id, title + first author), ranking with foundational papers and new-preprint slots, cap 1000 (D-054) | `agents/research/` |
+| Screening: local Qwen 9B Q6_K, one call per paper, keep if unsure | `agents/research/screening.py` |
+| Recall test against a reference review, with leakage guard; loss attribution and `--cap` what-if; `preprints`, `rank-experiment`, `screening-sample`, `eval-screening` | `benchmark_tools/` |
 | Architecture, benchmark plan with pre-registered expectations, cost model | `docs/` |
 
 ## Order of work
@@ -19,15 +19,19 @@ A science research agent: give Hermes a topic and get a rigorous ~6-page review 
 3. ~~Screening: local Qwen, keep if unsure~~ ✅ 2026-11-25 (D-035)
 4. ~~Query generation with keyword feedback round~~ ✅ 2026-11-25 (D-038, D-041, D-042)
 5. ~~Discovery-recall validation on a second topic (MOFs: pool recall 57–64%)~~ ✅ 2026-11-25 (D-036)
-6. `run` + Hermes skill, and making them safe ← **current**
+6. ~~`run` + Hermes skill, and making them safe~~ ✅ 2026-12-01
    - 6a. ~~`run` on the state machine, Hermes skill, pop-up approval, `scope`, `status`, de-duplication, arXiv~~ ✅ 2026-11-30 (D-039, D-047, D-048, D-050, D-051)
-   - 6b. Live Hermes test of `scope` and the pop-up
-   - 6c. Error messages that state the next command; timing and tokens per step recorded in the run (D-048)
-   - 6d. Measurements on the MOF topic: arXiv on vs off; cap 300 / 500 / 1000; every missed reference attributed to the stage that lost it; count of ChemRxiv and other preprint DOIs already reaching us through OpenAlex (D-051)
-   - 6e. Docs: this plan, decisions D-047 to D-053, `why_agentic_workflow.md`, README link
-   - 6f. Cap 1000 for screening (D-054); ranking experiment on saved pools; arXiv re-check on the interatomic-potentials topic; evaluator input fix
-7. Screening test set (D-053): a tool samples ~100 papers from past runs; I label include/exclude (~1 hour); `research-agent eval-screening` scores precision and recall per setup (9B Q4 vs Q8, Med vs Ultra effort, 27B). Decides the screening model and quantisation.
-8. Full texts: open-access PDFs plus a drop folder for the rest, downloaded in parallel → MinerU only (D-049) → sections with DOI / page / section ids
+   - 6b. ~~Live Hermes test of `scope` and the pop-up; `run` opens the pop-up itself~~ ✅ 2026-12-01
+   - 6c. ~~Error messages that state the next command; timing and tokens per step recorded in the run~~ ✅ 2026-11-30 (D-048)
+   - 6d. ~~Measurements on the MOF topic: arXiv on vs off; cap 300 / 500 / 1000; loss attribution; preprint DOIs reaching us through OpenAlex~~ ✅ 2026-11-30 (D-051, D-055)
+   - 6e. ~~Docs: this plan, decisions D-047 to D-053, `why_agentic_workflow.md`, README link~~ ✅ 2026-11-30
+   - 6f. ~~Cap 1000 for screening; ranking experiment on saved pools; arXiv query fix (phrases from query generation); evaluator input fix~~ ✅ 2026-12-01 (D-054, D-056)
+7. Screening test set (D-053) ← **current**
+   - 7a. ~~Sample 100 papers from past runs (seed 1); model decisions kept in a separate file~~ ✅ 2026-12-01
+   - 7b. I pre-register the pass threshold (include recall ≥ 95%, then best precision) and the include/exclude rules, then label include/exclude (~1 hour)
+   - 7c. `eval-screening` per setup: Qwen 9B Q4 / Q6 / Q8, reasoning on vs off, 27B; one GPU model at a time; precision, recall on includes, and the no-abstract subset reported separately
+   - 7d. I choose the production screening model and quantisation
+8. Full texts: open-access PDFs plus a drop folder for the rest, downloaded in parallel → MinerU only (D-049) → sections with DOI / page / section ids. Needs a design discussion first (code exists in another repo).
 9. Evidence ledger: schema → local per-paper extraction (strict format + verbatim quote) → checks with one retry on the exact failure (quote not verbatim, number or unit not matching the parsed table), then flagged
    → **minimum version done: topic in, evidence ledger out**
 10. Ledger accuracy test (D-023) with the quantisation comparison (D-024) → **gate: the Analyst isn't built until the ledger passes**
@@ -38,10 +42,16 @@ A science research agent: give Hermes a topic and get a rigorous ~6-page review 
 15. Bounded search agent (D-052): JSON plan of search actions, validated by code against tools, arguments, order and budget
 16. Full benchmark: setups × topic set; arms A (fixed workflow), B (bounded search agent), C (GPT Researcher on the same models) (D-046); blind grading by me, including yes/no key points per topic
 
-More preprint servers (ChemRxiv, engrXiv and others) get their own search only where 6d shows OpenAlex misses them.
+OpenAlex already returns ChemRxiv and other repository papers (D-055); other preprint servers get their own search only where the `preprints` count on a new topic shows OpenAlex misses them.
+
+## Known findings (not blockers; for a discovery-quality pass before step 16)
+- Biggest loss is papers never found by search (MLIP: 26.5% of references); a broad Chem Rev review reaches only 40% recall@1000.
+- Elsevier: 76–88% of papers lack abstracts (Crossref has none either); costs ~1–2 papers per review at @1000, so the Elsevier API isn't worth it yet.
+- Query generation can pick a generic anchor ("interface" for solid-state battery interfaces), so free-form queries drop the topic noun; research questions from the 9B model can be too narrow for a review.
+- To check: one run's queries step showed 0 calls / 0 tokens (generation skipped, or tokens not recorded).
 
 ## Current step
-Step 6: finish 6b–6e. All LLM steps local until step 14 (D-033).
+Step 7: screening test set. All LLM steps local until step 14 (D-033).
 
 ## Folder layout
 ```
@@ -62,9 +72,9 @@ research-agent/
   hermes_skill/         # Hermes skill that calls the CLI
   docs/                 # project docs (D-029)
   tests/
-  data/                 # gitignored: pdfs, parsed text, index, runs
+  data/                 # gitignored: pdfs, parsed text, index, runs, screening labels
   README.md             # links into docs/
 ```
 
 ## How the docs work
-Claude writes doc changes as exact edits inside Codex prompts (D-034). Codex applies them, runs the tests, commits and pushes by itself (D-047). Claude keeps the claude.ai Project copies in sync.
+Claude hands over full replacement files for `plan.md`, `design_decisions.md` and `engineering_decisions.md`; I review, place and commit them myself. If an approved Codex job changes a doc instead, Codex commits it with the code (D-047). Either way, Claude updates its claude.ai Project copies to match the repo (D-057).

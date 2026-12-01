@@ -64,6 +64,7 @@ Illustrative funnel: ~300 candidates → ~60 after screening → 30–40 read in
 - **Domain profiles and topic libraries:** the multi-domain goal is decided (D-028); how profiles work is not. Proposal: one engine; domain profiles (science first, then finance, CS, maths, business) hold sources, evidence rules, ledger fields, prompts, report template and review checklist; topics (e.g. keratin) hold scope, seed papers and a growing paper library. Extract the general design when a second profile exists. `profiles/science/` in the layout prepares for this.
 - **RAG stance:** don't use retrieval for extraction (it only finds what you knew to ask); read every selected paper fully. RAG serves the writer and reviewer.
 - Ledger schema; MinerU table/equation handling; extraction quantisation (Q4_K_M now, Q6_K / Q8_0 tested under D-024); GPU scheduling between Qwen, MinerU and simulations; remote access and remote GPU jobs (in the original brief, not designed yet).
+- **Scheduled runs:** whether daily runs started by Hermes Scheduled jobs use a pre-approved scope or skip the scoping checkpoint (D-044).
 
 ## Decisions
 Newest at the bottom. Never delete an entry: if a decision changes, add a new one that says which entry it replaces.
@@ -211,6 +212,20 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Rejected:** few-shot examples of technique names (topic-specific); more queries from Qwen (more generic queries, bigger pool, harsher cut); waiting for cloud scoping (plan step 14) with weak discovery until then
 - **Date:** 2026-11-25
 
+### D-043 — Roles are fixed prompt templates; LLM-written content only in set slots; no Hermes bot chat (extends D-009)
+- **Decision:** each agent role (Research, Analyst, Writer, Editor) is code with its own fixed prompt template(s), its own model and its own tools, and passes JSON or files to the next role, never chat. Code makes every control decision (stop rules, loop caps, which sections to re-check, retries); LLMs only make judgments inside a step (keep/drop, gaps, approve/revise). Only two steps write content that steers later steps, and only into fixed template slots: **scoping** (research questions, search terms, include/exclude rules, feeding screening, gap check and review) and **gap check** (the next round's search briefs). The pipeline is not rebuilt as Hermes Bot Mode bots (one Hermes profile per role, handing off with @mentions in a group chat), even though Hermes Desktop now offers that.
+- **Why:** the topic changes every run ("leaching" vs "predictive leaching"), so scoping must adapt, but fixed templates stop drift between runs, keep every failure traceable to one step, stop text from a paper being treated as an instruction, and can be tuned and benchmarked one at a time. A 9B model coordinating over chat won't reliably follow "stop when few new papers" or "re-check only the changed sections", and full-paper reading would overflow a chatting bot's context; small fresh contexts per call keep it within 64K. It remains an agentic workflow: LLM judgments choose the path, code sets the limits.
+- **Rejected:** Hermes Bot Mode bots @mentioning each other; LLMs writing full prompts for other roles (the fully autonomous multi-agent style: many times the tokens and needs a frontier model delegating)
+- **Note:** autonomy can grow later where a benchmark shows it helps, first inside one step (e.g. query expansion as a bounded agent under the controller).
+- **Date:** 2026-11-27
+
+### D-044 — I approve the scope before a run searches (interactive runs)
+- **Decision:** after scoping writes the research questions, search terms and include/exclude rules, the run pauses and shows them to me; nothing is searched until I approve or edit them.
+- **Why:** ambiguous requests ("tell me about the Gini": economics or reactivity descriptors?) would otherwise waste a whole run on the wrong topic, and every later step is built on the scope. The checkpoint is cheap.
+- **Rejected:** fully automatic scoping with no check
+- **Note:** how scheduled runs handle this (pre-approved scope or no pause) is not decided yet.
+- **Date:** 2026-11-27
+
 ### D-050 — Scope approval is a desktop pop-up only a person can click (extends D-044)
 - **Decision:** `run --resume <folder> --approve` opens a Windows dialog showing the topic, anchor, questions and queries; the run continues only if I click OK. Cancel, a missing desktop session or any error counts as not approved (exit code 3). No flag, environment variable or setting skips it; `--yes` is removed until scheduled runs are designed. A scope edited after approval must be approved again. The approval is recorded in the run's state by code.
 - **Why:** in live tests Hermes on Qwen 9B approved the scope itself twice, ignoring the skill's rules, and a Hermes config rule meant to block `--approve` didn't stop it. A model can type commands but can't click a desktop dialog, so the checkpoint holds whatever the agent does.
@@ -245,4 +260,5 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Decision:** keep the default ranking weights. Weight combinations tuned on the MOF and biomass pools are not adopted. An embedding-similarity component remains a candidate; on the held-out MLIP pool: the cache was missing 1,874 of 1,994 vectors needed to measure embedding recall. Adopt it only if it helps on held-out topics without hurting others.
 - **Why:** the best tuned weights raised MOF recall@1000 from 43% to 48% but cut biomass from 17% to 15% (overfitting to the tuning topics). Embeddings added about 1.5 points on MOF and held biomass level. With cap 1000, ranking is no longer the largest loss on MLIPs (8.6%); papers never found by search are (26.5%).
 - **Rejected:** adopting the best grid weights; changing weights by impression
+- **Note (2026-12-01):** grid weights 0.5/0/2/0.5 checked on 4 reference reviews: +5 points (MOF), +5.6 (MLIP reference 1), −2.2 (MLIP Chem Rev), −2 (biomass). Mixed, so the decision stands. Embeddings ≈ neutral.
 - **Date:** 2026-11-30

@@ -62,6 +62,21 @@ How research-agent is built: stack, repo, workflow. What the system *is* lives i
 - **Rejected:** full replacement files (D-001's original hand-over); letting Codex write doc text itself (docs would drift from the decisions made with Claude)
 - **Date:** 2026-11-25
 
+### D-045 — Control flow lives in Python code, never in prompts or model choices
+- **Decision:** everything that decides *what happens next* is plain Python in `pipeline.py` and the agent modules: step order, loop caps, stop rules (`if new_papers < threshold: break`), which sections go to re-check (diff old vs new draft), retries, resuming, and which model a step uses (setup config). An LLM call is a function: fixed template + data in → strict JSON out → validated by code → retried if invalid. No model is ever asked "what should we do next?". Design side: D-009, D-043.
+- **Why:**
+  - **Reliability:** a 9B model forgets counts, thresholds and which sections it changed; an `if` statement doesn't. Each call is one narrow, checkable question, which is where small models are reliable.
+  - **Context:** each call gets a small, fresh context (one abstract, one paper chunk, one section) instead of a growing chat history, so the 9B stays inside 64K on a 16 GB GPU.
+  - **Reproducibility:** same inputs, same path. Two runs on one topic differ only in model outputs, not in which steps ran, so benchmark differences (D-017, D-018) are real.
+  - **Traceability:** a bad report traces to one step, one input and one output saved in the run folder; nothing hides inside a model's improvised plan.
+  - **Testability:** the controller, stop rules and checks are unit-tested with fake model outputs, without a GPU or an API key.
+  - **Resumability:** saved state per step means a crash, a stopped run or an unloaded Qwen (GPU needed for MinerU or a simulation) resumes where it stopped (D-035 caching, D-039).
+  - **Cost control:** token use per run is predictable and capped, because no model can decide to loop, re-read or call a cloud step again. That's what makes the cost model (D-015, D-026) hold.
+  - **Safety:** text from a paper can't become an instruction that changes the run, since model outputs only fill data slots.
+  - **Swappable models:** a step's model changes in config without touching the logic, so a step can move local ↔ cloud based on the benchmark.
+- **Rejected:** an LLM orchestrator choosing the next step; Hermes Bot Mode bots handing off over @mentions; letting a model decide when a loop is done (it judges *what* is missing; code decides *whether* another round runs)
+- **Date:** 2026-11-27
+
 ### D-047 — Codex commits and pushes in BAP jobs (replaces the commit part of D-001 and "Codex still never commits" in D-034)
 - **Decision:** prompts go to Codex through BAP after I approve them. Codex runs the tests, stages only the intended files by path, checks the staged list for `.env`, `data/`, PDFs, model files and personal data, then commits with my git identity and pushes. No force-push, amend or rebase. If the tests fail, it stops without committing.
 - **Why:** copy-pasting commit blocks was the slowest part of every step; the checks keep the public repo clean without me in the loop for each commit.
@@ -80,3 +95,9 @@ How research-agent is built: stack, repo, workflow. What the system *is* lives i
 - **Rejected:** Qwen vision transcription; a parser comparison now (MinerU trusted; revisit only if extraction checks show parsing errors)
 - **Note:** a vision model may still check extracted tables against the page image later.
 - **Date:** 2026-11-30
+
+### D-057 — Full doc files from Claude, committed by me; Project copies always synced (replaces D-034)
+- **Decision:** Claude hands over full replacement files for `plan.md`, `design_decisions.md` and `engineering_decisions.md`; I review, place and commit them myself. An approved Codex job may still change a doc, and then Codex commits it with the code (D-047). Whichever route changes a doc, Claude updates its claude.ai Project copy to match the repo.
+- **Why:** decisions D-050 to D-056 were written by Codex and never reached the Project copies, so Claude was working from files missing seven decisions and couldn't hand over safe replacements. Full files are quicker for me to check and drop in than edit lists.
+- **Rejected:** exact edits inside every Codex prompt (D-034; the Project copies drifted); me editing every doc by hand
+- **Date:** 2026-12-01
