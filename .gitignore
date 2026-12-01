@@ -4,6 +4,7 @@ env/
 ENV/
 __pycache__/
 .pytest_cache/
+.pytest_tmp/
 *.egg-info/
 .env
 logs/

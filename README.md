@@ -18,10 +18,15 @@ py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 .\.venv\Scripts\research-agent.exe --help
 .\.venv\Scripts\research-agent.exe run "Solid-state battery interfaces" --setup local
-.\.venv\Scripts\python.exe -m pytest
 ```
 
 The available setups are `premium`, `optimized`, `budget`, and `local`. The default is `local`.
+
+## Running tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
 
 ## Pipeline diagram
 

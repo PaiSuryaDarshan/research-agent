@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -48,7 +49,9 @@ def test_status_prints_saved_progress_without_writing(tmp_path, capsys, status):
     assert f"Run status: {status}" in output
     assert "queries: done | attempts: 1 | total_attempts: 1 | error: -" in output
     assert "Scope edits: 1" in output
-    assert f"Run folder: {folder}" in output
+    printed_folder = next(line.removeprefix("Run folder: ") for line in output.splitlines()
+                          if line.startswith("Run folder: "))
+    assert Path(printed_folder).resolve() == folder.resolve()
     if status == "awaiting_approval":
         assert "Approval: none" in output
         assert "Kept after discovery:" not in output
