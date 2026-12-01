@@ -10,10 +10,37 @@ import httpx
 from .dedup import arxiv_id
 from .models import normalize_doi
 from .queries import normalize_query
+from .ranking import STOPWORDS
 
 API_URL = "https://export.arxiv.org/api/query"
+ARXIV_CATEGORIES = ("physics.chem-ph", "physics.comp-ph", "cond-mat.mtrl-sci", "cond-mat.soft", "cs.LG")
+_TECHNICAL_PHRASES = (
+    "machine learned interatomic potentials", "gaussian approximation potentials",
+    "gaussian approximation potential", "machine learned potentials", "neural network potentials",
+    "interatomic potentials", "interatomic potential", "molecular dynamics",
+    "active learning", "deep learning", "energy conservation", "density functional theory",
+    "metal organic frameworks", "carbon capture", "solid state battery",
+)
 NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 logger = logging.getLogger(__name__)
+
+
+def _search_terms(query: str) -> list[str]:
+    words = normalize_query(query).split()
+    # Saved MLIP queries may already contain this suffix after being normalized.
+    if words and words[-1] in {"mlip", "mlips"}:
+        words.pop()
+    remaining = " " + " ".join(words) + " "
+    phrases = []
+    for phrase in _TECHNICAL_PHRASES:
+        if f" {phrase} " in remaining:
+            phrases.append(phrase)
+            remaining = remaining.replace(f" {phrase} ", " ")
+    content = dict.fromkeys(
+        word for word in remaining.split()
+        if len(word) > 2 and word not in STOPWORDS and word != "versus"
+    )
+    return [*phrases, *sorted(content, key=len, reverse=True)][:3]
 
 
 @dataclass(frozen=True)
@@ -78,12 +105,23 @@ class ArxivClient:
         self.failures = 0
 
     def search(self, query: str, max_results: int = 50) -> list[ArxivHit]:
-        terms = normalize_query(query).split()
-        if not terms:
+        terms = _search_terms(query)
+        if not terms or max_results <= 0:
             return []
+        limit = min(max_results, 50)
+        hits = self._request(terms, limit)
+        if hits == [] and len(terms) > 1:
+            terms.remove(min(terms, key=len))
+            hits = self._request(terms, limit)
+        return hits or []
+
+    def _request(self, terms: list[str], max_results: int) -> list[ArxivHit] | None:
+        search = " AND ".join(f'all:"{term}"' if " " in term else f"all:{term}" for term in terms)
+        categories = " OR ".join(f"cat:{category}" for category in ARXIV_CATEGORIES)
         params = {
-            "search_query": " AND ".join(f"all:{term}" for term in terms),
+            "search_query": f"({search}) AND ({categories})",
             "max_results": max_results,
+            "sortBy": "relevance",
         }
         for attempt in range(3):
             if self._last_call is not None:
@@ -106,4 +144,4 @@ class ArxivClient:
                 break
         self.failures += 1
         logger.warning("arXiv search failed (%s); continuing with available results.", reason)
-        return []
+        return None

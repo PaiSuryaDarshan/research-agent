@@ -74,10 +74,45 @@ def test_arxiv_requests_are_rate_limited_even_on_retry():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         arxiv = ArxivClient(http, clock=clock.read, wait=clock.wait)
-        assert arxiv.search("framework CO2") == []
+        assert arxiv.search("framework") == []
         assert arxiv.search("adsorption") == []
     assert times == [0, 3, 7, 10]
     assert (arxiv.calls, arxiv.failures) == (4, 0)
+
+
+def test_arxiv_phrases_categories_and_top_50():
+    def handler(request):
+        assert request.url.params["search_query"] == (
+            '(all:"interatomic potentials" AND all:"active learning" AND all:workflow) AND '
+            "(cat:physics.chem-ph OR cat:physics.comp-ph OR cat:cond-mat.mtrl-sci OR cat:cond-mat.soft OR cat:cs.LG)"
+        )
+        assert request.url.params["sortBy"] == "relevance"
+        assert request.url.params["max_results"] == "50"
+        return httpx.Response(200, content=atom(*(entry(f"2401.{i:05d}", f"Paper {i}") for i in range(55))))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        arxiv = ArxivClient(http)
+        hits = arxiv.search("active learning workflow for training interatomic potentials MLIPs", 100)
+    assert [hit.title for hit in hits] == [f"Paper {i}" for i in range(50)]
+    assert arxiv.calls == 1
+
+
+def test_arxiv_empty_feed_relaxes_shortest_term_once():
+    clock = Clock()
+    requests = []
+
+    def handler(request):
+        requests.append((clock.now, request.url.params["search_query"].split(") AND (cat:", 1)[0]))
+        return httpx.Response(200, content=atom())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        arxiv = ArxivClient(http, clock=clock.read, wait=clock.wait)
+        assert arxiv.search("interatomic potentials for molecular dynamics drift") == []
+    assert requests == [
+        (0, '(all:"interatomic potentials" AND all:"molecular dynamics" AND all:drift'),
+        (3, '(all:"interatomic potentials" AND all:"molecular dynamics"'),
+    ]
+    assert arxiv.failures == 0
 
 
 def test_discovery_maps_dois_and_reserves_recent_unmatched_paper(tmp_path):
@@ -93,7 +128,7 @@ def test_discovery_maps_dois_and_reserves_recent_unmatched_paper(tmp_path):
     def handler(request):
         if request.url.host == "export.arxiv.org":
             assert request.url.params["max_results"] == "4"
-            assert request.url.params["search_query"] == "all:metal AND all:framework AND all:adsorption"
+            assert request.url.params["search_query"].startswith("(all:adsorption AND all:framework AND all:metal) AND (cat:")
             return httpx.Response(200, content=feed)
         if filter_value := request.url.params.get("filter"):
             filters.append(filter_value)
