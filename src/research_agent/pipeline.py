@@ -355,7 +355,7 @@ class Pipeline:
         self.state["updated_at"] = _now()
         _write_json(self.folder / "state.json", self.state)
 
-    def run(self, *, approve: bool = False) -> str:
+    def run(self) -> str:
         steps = self.state["steps"]
         # A failed query generation may have no scope yet. It must be able to retry.
         scope = None
@@ -380,8 +380,6 @@ class Pipeline:
             if name == "approve_scope":
                 self.state["status"] = "awaiting_approval"
                 self._save()
-                if not approve:
-                    return "awaiting_approval"
                 scope = self.read_scope()
                 with _measure_step(step):
                     self._save()

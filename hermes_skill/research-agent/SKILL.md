@@ -23,31 +23,26 @@ Already installed and configured on this PC. The commands below work in bash, cm
 
 ## Workflow
 
-1. Start in the foreground. Replace `<topic>` with the user's topic. Remove double quotes inside the topic before wrapping it in double quotes. Keep the run folder from the `Run folder:` line. Use forward slashes in paths. If the command fails, go to step 6.
+1. Start the run in the background. Replace `<topic>` with the user's topic and remove double quotes inside it. The same run opens the approval pop-up after saving the scope and continues when the user clicks OK. Keep the session ID and monitor it as in step 2.
 
    ```python
-   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run \"<topic>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=False, pty=False)
+   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run \"<topic>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, pty=False)
    ```
 
-2. Show the anchor and copy the numbered research questions and queries exactly as printed. Say "I'll open an approval window on your screen: click OK to approve or Cancel." Then start the command in the background using the actual run folder.
+2. Poll at most once per minute. Read the log once at completion if the poll omits the output. On success, report the CLI summary and stop. On exit code 3, keep the run folder from the `Run folder:` line, show the saved scope and ask what the user wants to change. On exit code 2, show the CLI error and use the `Next:` line to identify the recovery command.
 
    ```python
-   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run --resume \"<run folder>\" --approve", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, pty=False)
    process(action="poll", session_id="<session ID>")
    process(action="log", session_id="<session ID>")
    ```
 
-3. If the user wants changes, translate them into one `scope` command. Use the numbers from the last printed scope. Wait for any approval job to exit before changing the scope. Run the command, show the printed scope, then go back to step 2 for pop-up approval.
+3. If the user wants changes, translate them into one `scope` command. Use the numbers from the last printed scope. Wait for the active run to exit before changing the scope. Show the updated scope, then resume as in step 4.
 
    ```python
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe scope \"<run folder>\" --add-query \"carbon capture sorbent stability\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=False, pty=False)
    ```
 
-4. Keep the session ID and poll at most once per minute. Read the log once at completion if the poll omits the output. On success, report only the CLI summary lines and stop. If the CLI pauses for approval again, go back to step 2.
-
-5. On exit code 3, tell the user the scope wasn't approved and ask what they want to change. For requested changes, follow step 3.
-
-6. On exit code 2, show the CLI error. If it reported a run folder, read `<run folder>/state.json` and report any step marked `failed`. Use the command below only if the user asks to retry a failed run. Monitor it as in step 4.
+4. Resume after a scope edit or when the user asks to retry. Use forward slashes in folder paths and monitor the session as in step 2. A pending scope opens the pop-up during resume.
 
    ```python
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run --resume \"<run folder>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, pty=False)

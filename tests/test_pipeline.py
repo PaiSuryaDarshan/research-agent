@@ -55,32 +55,34 @@ def read_state(folder):
     return json.loads((folder / "state.json").read_text(encoding="utf-8"))
 
 
-def test_new_run_pauses_at_approval(stages, capsys):
+def test_new_run_opens_popup_once_after_saving_scope(stages):
+    def approve(scope):
+        folder = run_folder()
+        state = read_state(folder)
+        assert state["status"] == "awaiting_approval"
+        assert state["step_order"] == ["queries", "approve_scope", "discover", "screen"]
+        assert state["steps"]["queries"]["status"] == "done"
+        assert (folder / "scope.json").is_file()
+        assert scope["queries"] == ["carbon capture sorbents"]
+        stages.discover.assert_not_called()
+        return True
+
+    stages.confirm_scope.side_effect = approve
     assert main(["run", "Capture"]) == 0
-    folder = run_folder()
-    state = read_state(folder)
-    assert state["status"] == "awaiting_approval"
-    assert state["step_order"] == ["queries", "approve_scope", "discover", "screen"]
-    assert state["steps"]["queries"]["status"] == "done"
-    assert state["steps"]["approve_scope"]["attempts"] == 0
-    stages.confirm_scope.assert_not_called()
-    assert (folder / "scope.json").is_file()
-    stages.discover.assert_not_called()
-    output = capsys.readouterr().out
-    assert "Anchor: carbon capture" in output
-    assert "Which materials work?" in output
-    assert "carbon capture sorbents" in output
-    assert "Use research-agent scope" in output
-    assert f"Approve with: research-agent run --resume {folder} --approve" in output
+    stages.confirm_scope.assert_called_once()
+    assert read_state(run_folder())["status"] == "done"
 
 
-def test_resume_with_approval_finishes_and_reuses_options(stages, capsys):
+def test_resume_opens_popup_and_reuses_options(stages, capsys):
+    stages.confirm_scope.side_effect = [False, True]
     assert main([
         "run", "Capture", "--max-per-query", "12", "--max-candidates", "9", "--criteria", "Lab studies",
-    ]) == 0
+    ]) == 3
     folder = run_folder()
+    stages.confirm_scope.reset_mock()
     capsys.readouterr()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
+    stages.confirm_scope.assert_called_once()
     state = read_state(folder)
     assert state["status"] == "done"
     assert state["approval"]["method"] == "popup"
@@ -111,7 +113,6 @@ def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
     monkeypatch.setattr(pipeline, "monotonic", lambda: next(tick))
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
     steps = read_state(folder)["steps"]
     for name, step in steps.items():
         assert step["started_at"].endswith("+00:00") and step["finished_at"].endswith("+00:00")
@@ -138,8 +139,6 @@ def test_run_default_cap_and_screening_progress(stages, capsys):
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
     assert read_state(folder)["options"]["max_candidates"] == 1000
-    capsys.readouterr()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
     assert stages.discover.call_args.kwargs["max_candidates"] == 1000
     assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("Screened ")] == [
         "Screened 50/121 (0 cached)", "Screened 100/121 (0 cached)", "Screened 121/121 (0 cached)",
@@ -147,10 +146,11 @@ def test_run_default_cap_and_screening_progress(stages, capsys):
 
 
 def test_run_persists_no_arxiv_through_resume(stages):
-    assert main(["run", "Capture", "--no-arxiv"]) == 0
+    stages.confirm_scope.side_effect = [False, True]
+    assert main(["run", "Capture", "--no-arxiv"]) == 3
     folder = run_folder()
     assert read_state(folder)["options"]["no_arxiv"] is True
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
     assert stages.discover.call_args.kwargs["sources"] == ("openalex",)
 
 
@@ -158,20 +158,15 @@ def test_resume_skips_done_steps(stages):
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
     assert main(["run", "--resume", str(folder)]) == 0
-    stages.generate.assert_called_once()
-    stages.discover.assert_not_called()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
-    assert main(["run", "--resume", str(folder)]) == 0
     for stage in vars(stages).values():
         stage.assert_called_once()
 
 
 def test_resume_after_interrupted_screen_reuses_discovery(stages):
     stages.screen_run.side_effect = [KeyboardInterrupt, stages.screen_run.return_value]
-    assert main(["run", "Capture"]) == 0
-    folder = run_folder()
     with pytest.raises(KeyboardInterrupt):
-        main(["run", "--resume", str(folder), "--approve"])
+        main(["run", "Capture"])
+    folder = run_folder()
     assert main(["run", "--resume", str(folder)]) == 0
     state = read_state(folder)
     assert state["steps"]["screen"]["attempts"] == 2
@@ -182,14 +177,15 @@ def test_resume_after_interrupted_screen_reuses_discovery(stages):
 
 
 def test_resume_uses_edited_scope(stages):
-    assert main(["run", "Capture"]) == 0
+    stages.confirm_scope.side_effect = [False, True]
+    assert main(["run", "Capture"]) == 3
     folder = run_folder()
     scope_path = folder / "scope.json"
     scope = json.loads(scope_path.read_text(encoding="utf-8"))
     scope.update(anchor="direct air capture", queries=["solid sorbents"], questions=["What degrades?"])
     del scope["query_details"]
     scope_path.write_text(json.dumps(scope), encoding="utf-8")
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
     assert stages.discover.call_args.args[1] == ["solid sorbents"]
     assert stages.discover.call_args.kwargs["feedback_anchor"] == "direct air capture"
     assert stages.save_run.call_args.kwargs["questions"] == ["What degrades?"]
@@ -208,9 +204,8 @@ def test_retry_succeeds_on_second_attempt(stages):
 @pytest.mark.parametrize("legacy_checkpoint", [False, True])
 def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkpoint):
     stages.discover.side_effect = pipeline.OpenAlexError("OpenAlex unavailable")
-    assert main(["run", "Capture"]) == 0
+    assert main(["run", "Capture"]) == 2
     folder = run_folder()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 2
     state = read_state(folder)
     step = state["steps"]["discover"]
     assert state["status"] == "failed"
@@ -246,9 +241,9 @@ def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkp
 def test_popup_decline_leaves_run_awaiting_approval(stages, capsys, failure):
     stages.confirm_scope.return_value = False
     stages.confirm_scope.side_effect = failure
-    assert main(["run", "Capture"]) == 0
+    assert main(["run", "Capture"]) == 3
     folder = run_folder()
-    assert main(["run", "--resume", str(folder), "--approve"]) == 3
+    stages.confirm_scope.assert_called_once()
     assert capsys.readouterr().err.splitlines() == [
         "Scope not approved (pop-up cancelled or unavailable).",
         f'Next: research-agent scope "{folder.as_posix()}"',
@@ -260,23 +255,19 @@ def test_popup_decline_leaves_run_awaiting_approval(stages, capsys, failure):
 
 
 def test_scope_changed_during_popup_requires_new_approval(stages):
-    assert main(["run", "Capture"]) == 0
-    folder = run_folder()
-
     def change_scope(_scope):
-        path = folder / "scope.json"
+        path = run_folder() / "scope.json"
         edited = json.loads(path.read_text(encoding="utf-8"))
         edited["queries"] = ["different query"]
         path.write_text(json.dumps(edited), encoding="utf-8")
         return True
 
     stages.confirm_scope.side_effect = change_scope
-    assert main(["run", "--resume", str(folder), "--approve"]) == 2
+    assert main(["run", "Capture"]) == 2
     stages.discover.assert_not_called()
-    assert main(["run", "--resume", str(folder)]) == 0
-    assert read_state(folder)["status"] == "awaiting_approval"
+    folder = run_folder()
     stages.confirm_scope.side_effect = None
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
     assert stages.discover.call_args.args[1] == ["different query"]
 
 
@@ -294,7 +285,8 @@ def test_popup_unavailable_without_visible_window_station(monkeypatch):
 
 def test_fallback_is_saved_and_warned_in_cli_and_popup(stages, monkeypatch, capsys):
     stages.generate.return_value["query_source"] = "fallback"
-    assert main(["run", "Capture"]) == 0
+    stages.confirm_scope.return_value = False
+    assert main(["run", "Capture"]) == 3
     folder = run_folder()
     saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
     assert saved["query_source"] == "fallback"
@@ -315,7 +307,7 @@ def test_fallback_is_saved_and_warned_in_cli_and_popup(stages, monkeypatch, caps
     )
     monkeypatch.setattr(pipeline.ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
     stages.confirm_scope.side_effect = pipeline._show_scope_dialog
-    assert main(["run", "--resume", str(folder), "--approve"]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
     assert pipeline.FALLBACK_WARNING in user32.MessageBoxW.call_args.args[1]
     assert stages.discover.call_args.kwargs["feedback_anchor"] is None
 
@@ -328,10 +320,13 @@ def test_fallback_is_saved_and_warned_in_cli_and_popup(stages, monkeypatch, caps
     (json.dumps({"anchor": None, "questions": [], "queries": ["query"] * 11}), "queries"),
 ])
 def test_invalid_scope_stops_resume_before_popup(stages, capsys, content, problem):
-    assert main(["run", "Capture"]) == 0
+    stages.confirm_scope.return_value = False
+    assert main(["run", "Capture"]) == 3
     folder = run_folder()
+    capsys.readouterr()
+    stages.confirm_scope.reset_mock()
     (folder / "scope.json").write_text(content, encoding="utf-8")
-    assert main(["run", "--resume", str(folder), "--approve"]) == 2
+    assert main(["run", "--resume", str(folder)]) == 2
     error = capsys.readouterr().err
     assert "scope.json" in error and problem in error
     assert f'Next: research-agent scope "{folder.as_posix()}" --help' in error

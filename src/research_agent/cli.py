@@ -17,7 +17,7 @@ from .benchmark_tools.preprints import count_preprints
 from .benchmark_tools.rank_experiment import CAPS, experiment, load_pool, optional_embeddings
 from .benchmark_tools.screening import evaluate_screening, sample_screening
 from .llm.lmstudio import LMStudioError, local_client
-from .pipeline import Pipeline, PipelineError, ScopeChangedError, ScopeError, StepFailed
+from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed
 
 
 def _error(message: str | Exception, command: str, *, code: int = 2) -> int:
@@ -193,7 +193,7 @@ def _print_approval(folder: Path) -> None:
     quoted = str(folder)
     if any(character.isspace() for character in quoted):
         quoted = f'"{quoted}"'
-    print(f"Approve with: research-agent run --resume {quoted} --approve")
+    print(f"Approve with: research-agent run --resume {quoted}")
 
 
 def _scope(args: argparse.Namespace) -> int:
@@ -300,24 +300,21 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pipeline = Pipeline(args.resume)
-        status = pipeline.run(approve=args.approve)
+        status = pipeline.run()
         if status == "approval_declined":
+            _print_scope(pipeline.read_scope())
+            print(f"Run folder: {pipeline.folder}")
             return _error("Scope not approved (pop-up cancelled or unavailable).",
                           _folder_command("scope", pipeline.folder), code=3)
-        if status == "awaiting_approval":
-            _print_scope(pipeline.read_scope())
-            print("Use research-agent scope to change the scope before approving.")
-            _print_approval(pipeline.folder)
-        else:
-            steps = pipeline.state["steps"]
-            screened = steps["screen"]
-            print(f"Kept after discovery: {steps['discover']['kept']}")
-            arxiv = steps["discover"].get("arxiv", {})
-            print(f"arXiv: {arxiv.get('hits', 0)} hits, {arxiv.get('matched', 0)} matched, "
-                  f"{arxiv.get('only_kept', 0)} arXiv-only kept")
-            print(f"Kept after screening: {screened['kept']}")
-            print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
-            print(f"Run folder: {pipeline.folder}")
+        steps = pipeline.state["steps"]
+        screened = steps["screen"]
+        print(f"Kept after discovery: {steps['discover']['kept']}")
+        arxiv = steps["discover"].get("arxiv", {})
+        print(f"arXiv: {arxiv.get('hits', 0)} hits, {arxiv.get('matched', 0)} matched, "
+              f"{arxiv.get('only_kept', 0)} arXiv-only kept")
+        print(f"Kept after screening: {screened['kept']}")
+        print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
+        print(f"Run folder: {pipeline.folder}")
     except Exception as error:
         if pipeline is None:
             if args.resume is not None:
@@ -326,8 +323,7 @@ def _run(args: argparse.Namespace) -> int:
             return _error(f"Could not create the run: {error}", "research-agent run --help")
         if isinstance(error, ScopeError):
             return _error(error, _folder_command("scope", pipeline.folder, flags=" --help"))
-        flags = " --approve" if isinstance(getattr(error, "cause", None), ScopeChangedError) else ""
-        return _error(error, _folder_command("run --resume", pipeline.folder, flags=flags))
+        return _error(error, _folder_command("run --resume", pipeline.folder))
     return 0
 
 
@@ -485,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("topic", nargs="?", help="Topic for a new run.")
     source.add_argument("--resume", type=Path, metavar="FOLDER", help="Continue a saved run with its original options.")
-    run.add_argument("--approve", action="store_true", help="Open the Windows scope approval pop-up when resuming.")
+    run.add_argument("--approve", action="store_true", help="Legacy resume option. Pending approval opens automatically.")
     run.add_argument(
         "--setup",
         choices=("premium", "optimized", "budget", "local"),

@@ -41,7 +41,8 @@ def test_hermes_skill_uses_short_shell_neutral_instructions():
 
 def test_hermes_skill_flags_exist_in_cli_help(capsys):
     skill_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*\b", SKILL_PATH.read_text(encoding="utf-8")))
-    assert {"--resume", "--approve"} <= skill_flags
+    assert "--resume" in skill_flags
+    assert "--approve" not in skill_flags
     help_flags = set()
     for command in ("run", "scope"):
         with pytest.raises(SystemExit) as result:
@@ -72,16 +73,18 @@ def test_hermes_skill_opens_popup_and_never_edits_files():
     assert "json.tool" not in skill
     assert "--yes" not in skill
 
-    approval_commands = []
+    run_commands = []
     for example in re.findall(r"```python\n(.*?)\n\s*```", skill, flags=re.S):
         tree = ast.parse(textwrap.dedent(example))
         for call in ast.walk(tree):
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "terminal":
                 args = {arg.arg: ast.literal_eval(arg.value) for arg in call.keywords}
-                if "--approve" in args["command"]:
+                if "research-agent.exe run " in args["command"]:
                     assert args["background"] is True
-                    approval_commands.append(args["command"])
-    assert approval_commands == [
+                    run_commands.append(args["command"])
+    assert run_commands == [
         'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
-        'research-agent.exe run --resume "<run folder>" --approve'
+        'research-agent.exe run "<topic>"',
+        'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
+        'research-agent.exe run --resume "<run folder>"',
     ]

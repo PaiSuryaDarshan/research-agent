@@ -17,11 +17,12 @@ def local_run(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "generate", lambda topic, *, client, diagnostics_path: {
         "anchor": topic, "questions": [], "queries": [topic], "query_details": [],
     })
+    monkeypatch.setattr(pipeline, "confirm_scope", lambda scope: False)
 
 
-def test_run_exits_zero(capsys):
-    assert main(["run", "Battery interfaces", "--setup", "local"]) == 0
-    assert "Approve with: research-agent run --resume " in capsys.readouterr().out
+def test_run_reports_unapproved_scope(capsys):
+    assert main(["run", "Battery interfaces", "--setup", "local"]) == 3
+    assert "Next: research-agent scope " in capsys.readouterr().err
 
 
 def test_run_echoes_topic(capsys):
