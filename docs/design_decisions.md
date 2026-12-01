@@ -240,3 +240,9 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Why:** on the MOF topic, OpenAlex alone returned 111 ChemRxiv papers and hundreds from other repositories, so it already covers them. arXiv added only 3–4 references to the pool there, so its value is re-checked on an arXiv-heavy topic before any further sources are added.
 - **Rejected:** adding every preprint server now
 - **Date:** 2026-11-30
+
+### D-056 — Keep the current ranking weights; embeddings stay a candidate (relates to D-031, D-037, D-054)
+- **Decision:** keep the default ranking weights. Weight combinations tuned on the MOF and biomass pools are not adopted. An embedding-similarity component remains a candidate; on the held-out MLIP pool: the cache was missing 1,874 of 1,994 vectors needed to measure embedding recall. Adopt it only if it helps on held-out topics without hurting others.
+- **Why:** the best tuned weights raised MOF recall@1000 from 43% to 48% but cut biomass from 17% to 15% (overfitting to the tuning topics). Embeddings added about 1.5 points on MOF and held biomass level. With cap 1000, ranking is no longer the largest loss on MLIPs (8.6%); papers never found by search are (26.5%).
+- **Rejected:** adopting the best grid weights; changing weights by impression
+- **Date:** 2026-11-30
