@@ -22,6 +22,22 @@ py -m venv .venv
 
 The available setups are `premium`, `optimized`, `budget`, and `local`. The default is `local`.
 
+## Fetching full texts
+
+Run `research-agent fetch <run-folder> --limit 40` from the repository root
+after screening. Fetch selects included and unsure papers by rank score, with
+foundational papers first. The limit is provisional and defaults to 40.
+
+The command reuses PDFs in `data/library/<key>/paper.pdf` across runs.
+`meta.json` records the source and checksum. Keys use a filesystem-safe DOI
+when available, then an arXiv or OpenAlex ID. For older runs, fetch uses
+`OPENALEX_API_KEY` from `.env` or the environment to look up open-access URLs.
+
+Check the run's `fetch_missing.csv` for missing papers and their suggested
+filenames. Save PDFs you obtain separately in `data/library/_drop/` with
+those filenames, then rerun the same command. See `fetch.json` for download
+and drop-folder results.
+
 ## Running tests
 
 ```powershell

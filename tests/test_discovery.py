@@ -59,16 +59,21 @@ def test_maps_work_and_rebuilds_abstract():
 
 
 def test_dedup_and_saved_run(tmp_path: Path, caplog):
+    location = {"pdf_url": "https://example.org/open.pdf"}
+    access = {"is_oa": True, "oa_status": "gold"}
+
     def handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
         assert params["api_key"] == KEY
         assert set(params["select"].split(",")) == {
             "id", "doi", "display_name", "publication_year", "type", "authorships",
             "primary_location", "cited_by_count", "abstract_inverted_index", "referenced_works", "keywords",
-            "ids", "locations",
+            "ids", "locations", "best_oa_location", "open_access",
         }
         results = (
-            [work(1, doi="https://doi.org/10.1234/First"), work(3)]
+            [work(1, doi="https://doi.org/10.1234/First") | {
+                "best_oa_location": location, "open_access": access
+            }, work(3)]
             if params["search"] == "first"
             else [work(2, doi="10.1234/first"), work(3)]
         )
@@ -115,6 +120,9 @@ def test_dedup_and_saved_run(tmp_path: Path, caplog):
     folder = save_run("A topic!", queries, 50, candidates, stats, runs_dir=tmp_path)
     assert folder.name.endswith("_a-topic")
     candidates_text = (folder / "candidates.jsonl").read_text(encoding="utf-8")
+    saved = next(row for row in map(json.loads, candidates_text.splitlines()) if row["doi"] == "10.1234/first")
+    assert saved["best_oa_location"] == location
+    assert saved["open_access"] == access
     metadata_text = (folder / "run.json").read_text(encoding="utf-8")
     assert [json.loads(line) for line in candidates_text.splitlines()] == [
         item.model_dump() for item in candidates

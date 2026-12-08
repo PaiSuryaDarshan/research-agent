@@ -45,6 +45,8 @@ class Candidate(BaseModel):
     source: SearchSource = "openalex"
     primary_category: str | None = None
     arxiv_published: date | None = None
+    best_oa_location: dict | None = None
+    open_access: dict | None = None
     selection_reason: Literal["new_preprint"] | None = None
     search_referenced_works: list[str] | None = None
     graph: float = 0.0

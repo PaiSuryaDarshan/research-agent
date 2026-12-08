@@ -8,6 +8,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .agents.research.discovery import discover, save_run
+from .agents.research.fetching import fetch_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
@@ -88,6 +89,31 @@ def _screen(args: argparse.Namespace) -> int:
     print(f"Foundational included without screening: {stats['foundational_included']}")
     print(f"Model: {stats['model']} | Tokens in: {stats['tokens_in']} | Tokens out: {stats['tokens_out']} "
           f"| Total tokens: {stats['total_tokens']} | Minutes: {stats['minutes_taken']:.2f}")
+    return 0
+
+
+def _fetch(args: argparse.Namespace) -> int:
+    retry = _folder_command("fetch", args.folder, flags=f" --limit {max(1, args.limit)}")
+    try:
+        report = fetch_run(args.folder, args.limit)
+    except FileNotFoundError as error:
+        if str(error).startswith("No screened.jsonl"):
+            command = "run --resume" if (args.folder / "state.json").is_file() else "screen"
+            return _error(error, _folder_command(command, args.folder))
+        return _error(error, retry)
+    except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError) as error:
+        return _error(error, retry)
+    missing = sum(report["missing"].values())
+    print(f"Selected {report['selected']} | Already in library {report['already_in_library']} "
+          f"| Downloaded {report['downloaded']} | From drop {report['from_drop']} | Missing {missing}")
+    if report["lookup_error"]:
+        print(f"OpenAlex lookup: {report['lookup_error']}")
+    if missing:
+        print("Missing: " + ", ".join(f"{reason}={count}" for reason, count in report["missing"].items()))
+        print(f"See {args.folder / 'fetch_missing.csv'}. Save missing PDFs into data/library/_drop/ "
+              f"as <key>.pdf, then rerun: {retry}")
+    if report["drop"]:
+        print(f"Drop-folder results: {args.folder / 'fetch.json'}")
     return 0
 
 
@@ -574,6 +600,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     screening.add_argument("folder", type=Path)
     screening.add_argument("--criteria", help="Additional inclusion criteria.")
     screening.add_argument("--limit", type=int, metavar="N", help="Screen only the first N candidates.")
+    fetching = commands.add_parser("fetch", help="Fetch open-access PDFs for a screened run.")
+    fetching.add_argument("folder", type=Path)
+    fetching.add_argument("--limit", type=int, default=40, metavar="N",
+                          help="Maximum kept papers to fetch (default: %(default)s).")
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -622,6 +652,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _status(args)
     if args.command == "screen":
         return _screen(args)
+    if args.command == "fetch":
+        return _fetch(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

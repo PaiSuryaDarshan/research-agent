@@ -15,7 +15,7 @@ from .models import Candidate, is_work_id, normalize_doi, work_id
 WORKS_URL = "https://api.openalex.org/works"
 SELECT_FIELDS = (
     "id,doi,display_name,publication_year,type,authorships,primary_location,"
-    "cited_by_count,abstract_inverted_index,referenced_works,ids,locations"
+    "cited_by_count,abstract_inverted_index,referenced_works,ids,locations,best_oa_location,open_access"
 )
 
 
@@ -79,6 +79,8 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
         venue=source.get("display_name"),
         cited_by_count=work.get("cited_by_count", 0),
         abstract=_rebuild_abstract(work.get("abstract_inverted_index")),
+        best_oa_location=work.get("best_oa_location"),
+        open_access=work.get("open_access"),
         referenced_works=work.get("referenced_works") or [],
         preprint_ids=list(dict.fromkeys(
             identifier for value, bare in identifiers
