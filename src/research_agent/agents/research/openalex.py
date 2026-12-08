@@ -81,6 +81,8 @@ def _candidate(work: dict[str, Any], query: str | None) -> Candidate:
         abstract=_rebuild_abstract(work.get("abstract_inverted_index")),
         best_oa_location=work.get("best_oa_location"),
         open_access=work.get("open_access"),
+        oa_locations=[location for location in work.get("locations") or [] if location and location.get("is_oa")]
+        if "locations" in work else None,
         referenced_works=work.get("referenced_works") or [],
         preprint_ids=list(dict.fromkeys(
             identifier for value, bare in identifiers

@@ -18,7 +18,7 @@ def paper(number=1, *, url=None, **fields):
         "openalex_id": f"https://openalex.org/W{number}", "title": f"Paper {number}",
         "year": 2026, "type": "article", "authors": [], "venue": None,
         "cited_by_count": 0, "abstract": None, "referenced_works": [], "found_by": [],
-        "best_oa_location": {"pdf_url": url}, "open_access": {"oa_status": "gold"},
+        "best_oa_location": {"pdf_url": url}, "open_access": {"oa_status": "gold"}, "oa_locations": [],
         "decision": "include", **fields,
     }
 
@@ -125,12 +125,12 @@ def test_host_serialisation_and_spacing(tmp_path, monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(get)) as http, ThreadPoolExecutor(2) as pool:
         downloads = fetching._Downloads(http)
-        first = pool.submit(downloads.download, "https://arxiv.org/one", tmp_path / "one")
+        first = pool.submit(downloads.download, "https://arxiv.org/one", tmp_path / "one", [])
         assert entered.wait(2)
 
         def second_request():
             submitting.set()
-            return downloads.download("https://arxiv.org/two", tmp_path / "two")
+            return downloads.download("https://arxiv.org/two", tmp_path / "two", [])
 
         second = pool.submit(second_request)
         assert submitting.wait(2)
@@ -150,14 +150,91 @@ def test_retry_and_url_priority(tmp_path, monkeypatch):
         urls.append(str(request.url))
         if request.url.host == "arxiv.org":
             return httpx.Response(200, content=PDF)
-        if len(urls) < 3:
-            return httpx.Response(429)
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    report = fetching.fetch_run(folder, 1, library=library, transport=httpx.MockTransport(get))
+    assert urls == ["https://example.org/direct"] * 2 + ["https://arxiv.org/pdf/2401.12345"]
+    assert report["papers"][0]["source"] == "arxiv"
+    assert delays.count(60) == 1
+    assert [item["status"] for item in report["papers"][0]["attempts"]] == [429, 429, 200]
+
+
+def test_repository_order_and_pdf_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENALEX_API_KEY", "fake")
+    folder, library = setup(tmp_path, paper(oa_locations=None))
+    publisher = "https://publisher.example/pdf"
+    proxy = "https://europepmc.org/redirect"
+    repo = "https://university.example/open.pdf"
+
+    def get(request):
+        if request.url.host == "api.openalex.org":
+            assert "locations" in request.url.params["select"].split(",")
+            return httpx.Response(200, json={"results": [{
+                "id": "https://openalex.org/W1",
+                "locations": [
+                    {"is_oa": True, "pdf_url": publisher},
+                    {"is_oa": False, "pdf_url": "https://closed.example/p.pdf"},
+                    {"is_oa": True, "pdf_url": proxy},
+                    {"is_oa": True, "pdf_url": repo, "source": {"type": "repository"}},
+                ],
+            }]})
+        if str(request.url) == proxy:
+            return httpx.Response(302, headers={"Location": publisher})
+        if str(request.url) == publisher:
+            return httpx.Response(403)
+        assert str(request.url) == repo
+        return httpx.Response(200, content=PDF)
+
+    report = fetching.fetch_run(folder, 1, library=library, transport=httpx.MockTransport(get))
+    assert report["downloaded"] == 1
+    assert report["papers"][0]["attempts"] == [
+        {"url": proxy, "host": "europepmc.org", "status": 302},
+        {"url": publisher, "host": "publisher.example", "status": 403, "reason": "HTTP 403"},
+        {"url": repo, "host": "university.example", "status": 200},
+    ]
+    assert json.loads((folder / "fetch.json").read_text()) == report
+
+
+def test_html_landing_fallback_deduplicates_urls(tmp_path):
+    html = "https://first.example/article"
+    pdf = "https://second.example/open"
+    work = paper(
+        best_oa_location={"landing_page_url": html},
+        oa_locations=[
+            {"is_oa": True, "landing_page_url": html + "#abstract"},
+            {"is_oa": False, "pdf_url": "https://closed.example/closed.pdf"},
+            {"is_oa": True, "landing_page_url": pdf},
+        ],
+        open_access={"is_oa": True, "oa_url": html},
+    )
+    folder, library = setup(tmp_path, work)
+
+    def get(request):
+        assert str(request.url) in (html, pdf)
+        return httpx.Response(200, content=PDF if str(request.url) == pdf else b"<html>")
+
+    report = fetching.fetch_run(folder, 1, library=library, transport=httpx.MockTransport(get))
+    assert report["downloaded"] == 1
+    assert report["papers"][0]["attempts"] == [
+        {"url": html, "host": "first.example", "status": 200, "reason": "not a pdf"},
+        {"url": pdf, "host": "second.example", "status": 200},
+    ]
+
+
+def test_missing_uses_last_candidate_failure(tmp_path):
+    denied = "https://first.example/direct"
+    html = "https://second.example/landing"
+    folder, library = setup(tmp_path, paper(url=denied, open_access={"oa_url": html}))
+
+    def get(request):
+        if str(request.url) == denied:
+            return httpx.Response(403)
+        assert str(request.url) == html
         return httpx.Response(200, content=b"<html>")
 
     report = fetching.fetch_run(folder, 1, library=library, transport=httpx.MockTransport(get))
-    assert urls == ["https://example.org/direct"] * 3 + ["https://arxiv.org/pdf/2401.12345"]
-    assert report["papers"][0]["source"] == "arxiv"
-    assert 1 in delays and 2 in delays
+    assert report["missing"] == {"not a pdf": 1}
+    assert [item["reason"] for item in report["papers"][0]["attempts"]] == ["HTTP 403", "not a pdf"]
 
 
 def test_drop_intake(tmp_path):
@@ -178,7 +255,8 @@ def test_drop_intake(tmp_path):
 
 def test_legacy_oa_batched_lookup(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENALEX_API_KEY", "fake")
-    folder, library = setup(tmp_path, *(paper(i, best_oa_location=None, open_access=None) for i in range(1, 52)))
+    folder, library = setup(tmp_path, *(paper(i, best_oa_location=None, open_access=None, oa_locations=None)
+                                       for i in range(1, 52)))
     batches = []
 
     def get(request):
@@ -187,12 +265,14 @@ def test_legacy_oa_batched_lookup(tmp_path, monkeypatch):
         ids = request.url.params["filter"].removeprefix("openalex_id:").split("|")
         batches.append(len(ids))
         return httpx.Response(200, json={"results": [
-            {"id": f"https://openalex.org/{ident}", "open_access": {"is_oa": False}} for ident in ids
+            {"id": f"https://openalex.org/{ident}", "open_access": {"is_oa": False},
+             "locations": [{"is_oa": False, "pdf_url": "https://closed.example/p.pdf"}]} for ident in ids
         ]})
 
     report = fetching.fetch_run(folder, 51, library=library, transport=httpx.MockTransport(get))
     assert batches == [50, 1]
     assert report["missing"] == {"no OA URL": 51}
+    assert all(not row["attempts"] for row in report["papers"])
 
 
 def test_cli_next_command(tmp_path, capsys):

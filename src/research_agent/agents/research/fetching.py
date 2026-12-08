@@ -6,6 +6,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from os import name as os_name
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -84,16 +86,37 @@ def _kept_papers(screened: Path) -> dict[str, Candidate]:
     return papers
 
 
-def _url_options(work: Candidate, oa: Candidate) -> list[tuple[str, str]]:
-    location = oa.best_oa_location or {}
+def _repository(location: dict) -> bool:
+    if (location.get("source") or {}).get("type") == "repository":
+        return True
+    for field in ("pdf_url", "landing_page_url"):
+        url = location.get(field)
+        if isinstance(url, str):
+            try:
+                host = httpx.URL(url).host.lower().rstrip(".")
+            except httpx.InvalidURL:
+                continue
+            if host in {"pmc.ncbi.nlm.nih.gov", "europepmc.org", "www.europepmc.org"}:
+                return True
+    return False
+
+
+def _url_options(oa: Candidate, preprint: str | None) -> list[tuple[str, str]]:
+    best = oa.best_oa_location
     access = oa.open_access or {}
-    urls = [(location.get("pdf_url"), "openalex_oa")]
-    if identifier := _arxiv(work) or _arxiv(oa):
-        urls.append((f"https://arxiv.org/pdf/{identifier}", "arxiv"))
-    urls.extend([(access.get("oa_url"), "openalex_oa"), (location.get("landing_page_url"), "openalex_oa")])
+    locations = [location for location in oa.oa_locations or [] if location.get("is_oa") is True]
+    if best and best.get("is_oa") is not False:
+        locations.insert(0, best)
+    locations.sort(key=lambda location: not _repository(location))
+    urls = [(location.get("pdf_url"), "openalex_oa") for location in locations]
+    if preprint:
+        urls.append((f"https://arxiv.org/pdf/{preprint}", "arxiv"))
+    urls.extend((location.get("landing_page_url"), "openalex_oa") for location in locations)
+    if access.get("is_oa") is not False:
+        urls.append((access.get("oa_url"), "openalex_oa"))
     unique = {}
-    for url, source in urls:
-        if isinstance(url, str) and url:
+    for value, source in urls:
+        if isinstance(value, str) and (url := value.strip().partition("#")[0]):
             unique.setdefault(url, source)
     return list(unique.items())
 
@@ -101,14 +124,14 @@ def _url_options(work: Candidate, oa: Candidate) -> list[tuple[str, str]]:
 def _lookup(works: Iterable[Candidate], http: httpx.Client) -> tuple[dict[str, Candidate], str | None]:
     ids = list(dict.fromkeys(
         work_id(work.openalex_id) for work in works
-        if is_work_id(work.openalex_id) and work.best_oa_location is None and work.open_access is None
+        if is_work_id(work.openalex_id) and work.oa_locations is None
     ))
     found = {}
     if ids:
         try:
             client = OpenAlexClient(http, openalex_key(dotenv_values(".env", interpolate=False)))
             for start in range(0, len(ids), 50):
-                rows = client.lookup(ids[start:start + 50], select="id,doi,best_oa_location,open_access,ids")
+                rows = client.lookup(ids[start:start + 50], select="id,doi,best_oa_location,open_access,ids,locations")
                 found.update((work_id(work.openalex_id), work) for work in rows)
         except OpenAlexError as error:
             return found, str(error)
@@ -117,6 +140,18 @@ def _lookup(works: Iterable[Candidate], http: httpx.Client) -> tuple[dict[str, C
 
 class _PDFError(Exception):
     pass
+
+
+def _retry_after(value: str, fallback: int) -> float:
+    if value.isdecimal():
+        return min(60, int(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return min(60, max(0, (date - datetime.now(UTC)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
 
 
 def _write_pdf(chunks: Iterable[bytes], destination: Path, deadline: float | None = None) -> tuple[str, int]:
@@ -147,9 +182,12 @@ class _Downloads:
         self.last_start: dict[str, float] = {}
         self.guard = Lock()
 
-    def _once(self, url: str, destination: Path) -> tuple[str, int]:
+    def _once(self, url: str, destination: Path, attempts: list[dict]) -> tuple[str, int]:
         for _ in range(11):
+            record = {"url": url, "host": None}
+            attempts.append(record)
             target = httpx.URL(url)
+            record["host"] = target.host or None
             if target.scheme not in {"http", "https"} or not target.host or target.userinfo:
                 raise _PDFError("invalid download URL")
             host = target.host.rstrip(".").lower()
@@ -166,6 +204,7 @@ class _Downloads:
                         sleep(delay)
                 self.last_start[host] = monotonic()
                 with self.http.stream("GET", target, follow_redirects=False) as response:
+                    record["status"] = response.status_code
                     if response.is_redirect and (location := response.headers.get("location")):
                         url = str(target.join(location))
                         continue
@@ -176,19 +215,30 @@ class _Downloads:
                     return _write_pdf(response.iter_bytes(), destination, self.last_start[host] + 60)
         raise _PDFError("too many redirects")
 
-    def download(self, url: str, destination: Path) -> tuple[str, int]:
+    def download(self, url: str, destination: Path, attempts: list[dict]) -> tuple[str, int]:
+        rate_limited = False
         for attempt in range(3):
             try:
-                return self._once(url, destination)
+                return self._once(url, destination, attempts)
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
-                if attempt == 2 or (status != 429 and not 500 <= status <= 599):
+                attempts[-1]["reason"] = f"HTTP {status}"
+                if attempt == 2 or (status == 429 and rate_limited) or (status != 429 and not 500 <= status <= 599):
                     raise _PDFError(f"HTTP {status}") from error
-                sleep(2 ** attempt)
+                delay = 2 ** attempt
+                if status == 429:
+                    rate_limited = True
+                    delay = _retry_after(error.response.headers.get("retry-after", ""), delay)
+                sleep(delay)
             except httpx.TimeoutException as error:
+                attempts[-1]["reason"] = "timeout"
                 raise _PDFError("timeout") from error
             except (httpx.RequestError, httpx.InvalidURL) as error:
+                attempts[-1]["reason"] = "download failed"
                 raise _PDFError("download failed") from error
+            except _PDFError as error:
+                attempts[-1]["reason"] = str(error)
+                raise
         raise AssertionError("Retry loop did not return or raise")
 
 
@@ -249,7 +299,8 @@ def _fetch_papers(selected: dict[str, Candidate], library: Path, http: httpx.Cli
 
     def fetch(item):
         key, work = item
-        row = {"key": key}
+        attempts = []
+        row = {"key": key, "attempts": attempts}
         if (library / key / "paper.pdf").is_file():
             status = "from drop" if key in drop_keys else "already in library"
             return row | {"status": status}
@@ -257,11 +308,13 @@ def _fetch_papers(selected: dict[str, Candidate], library: Path, http: httpx.Cli
         oa = work if found is None else work.model_copy(update={
             "best_oa_location": work.best_oa_location or found.best_oa_location,
             "open_access": work.open_access or found.open_access,
+            "oa_locations": found.oa_locations,
         })
         reason = "OA lookup failed" if lookup_error and is_work_id(work.openalex_id) and found is None else "no OA URL"
-        for url, source in _url_options(work, oa):
+        preprint = _arxiv(work) or (_arxiv(found) if found is not None else None)
+        for url, source in _url_options(oa, preprint):
             try:
-                _store(library, key, work, source, url, oa, lambda path: downloads.download(url, path))
+                _store(library, key, work, source, url, oa, lambda path: downloads.download(url, path, attempts))
             except _PDFError as error:
                 reason = str(error)
             else:
