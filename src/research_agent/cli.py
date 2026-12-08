@@ -13,7 +13,7 @@ from .agents.research.discovery import discover, save_run
 from .agents.research.fetching import fetch_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.parsing import ParseError, parse_run, restore_run_models
+from .agents.research.parsing import ParseError, backfill_provenance, parse_run, restore_run_models
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
@@ -171,6 +171,25 @@ def _restore_error(error: RestoreError, folder: Path) -> int:
             quoted = ["'" + arg.replace("'", "''") + "'" for arg in command[2:]]
             print("lms load " + " ".join(quoted), file=sys.stderr)
     return result
+
+
+def _provenance(args: argparse.Namespace) -> int:
+    if not (args.folder / "fetch.json").is_file():
+        return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
+    retry = _folder_command("provenance", args.folder, flags=" --force" if args.force else "")
+    try:
+        report = backfill_provenance(args.folder, force=args.force)
+    except (ParseError, OSError, ValueError, KeyError, TypeError) as error:
+        return _error(error, retry)
+    print(f"Built {len(report['built'])} | Already indexed {report['already_indexed']} "
+          f"| No complete MinerU parse {report['not_parsed']}")
+    for row in report["built"]:
+        print(f"  {row['key']}: {row['blocks']} blocks | {row['exact_match_percent']:.1f}% exact "
+              f"| {row['build_seconds']:.3f} seconds")
+    if report["built"]:
+        times = [row["build_seconds"] for row in report["built"]]
+        print(f"Build seconds per paper: mean {sum(times) / len(times):.3f} | max {max(times):.3f}")
+    return 0
 
 
 def _lmstudio_restore(args: argparse.Namespace) -> int:
@@ -729,6 +748,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parsing.add_argument("--no-lmstudio", action="store_true", help="Refuse GPU conflicts without unloading LM Studio.")
     restore = commands.add_parser("lmstudio-restore", help="Restore LM Studio models saved by an interrupted parse.")
     restore.add_argument("folder", type=Path)
+    provenance = commands.add_parser("provenance", help="Index existing MinerU outputs without running MinerU.")
+    provenance.add_argument("folder", type=Path)
+    provenance.add_argument("--force", action="store_true", help="Rebuild existing provenance indexes.")
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -783,6 +805,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _parse(args)
     if args.command == "lmstudio-restore":
         return _lmstudio_restore(args)
+    if args.command == "provenance":
+        return _provenance(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

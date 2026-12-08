@@ -45,9 +45,16 @@ def fake_runner(output, *, sha=SHA, extra=None):
         "package_versions": {"mineru": "4.2.2", "torch": "2.11.0+cu128"}, "llama_build": "b10000",
     })
     (output / "raw").mkdir()
+    contents = {
+        "markdown.md": "artifact",
+        "middle_json.json": json.dumps({"pages": [{"page_idx": 0, "blocks": [
+            {"type": "text", "bbox": [0, 0, 1, 1], "content": "artifact"}
+        ]}]}),
+        "structured_content.json": '{"pages":[]}',
+    }
     with ZipFile(output / "raw/document.zip", "w") as archive:
-        for name in parsing.ARTIFACTS:
-            archive.writestr(f"inside/{name}", "artifact")
+        for name, content in contents.items():
+            archive.writestr(f"inside/{name}", content)
         if extra is not None:
             archive.writestr(extra, "unsafe")
     return 0
@@ -69,7 +76,9 @@ def test_selection_dry_run_force_and_limit(tmp_path, monkeypatch):
     (entries[0] / "paper.pdf").unlink()
     complete = entries[1] / "mineru"
     complete.mkdir()
-    write_json(complete / "parse.json", {"status": "ok", "runner_id": parsing.RUNNER, "input_sha256": SHA})
+    write_json(complete / "parse.json", {"status": "ok", "runner_id": parsing.RUNNER,
+                                         "input_sha256": SHA, "provenance_summary": {"blocks": 1}})
+    (complete / "provenance.jsonl").write_text('{"block_id":"p0-b0"}\n')
     for name in parsing.ARTIFACTS:
         (complete / name).write_text("artifact")
 
@@ -161,6 +170,7 @@ def test_hash_provenance_resume_and_force_failure(tmp_path, monkeypatch):
     assert record["input_sha256"] == SHA
     assert record["versions"] == {"mineru": "4.2.2", "torch": "2.11.0+cu128", "llama.cpp": "b10000"}
     assert record["pages"] == 2
+    assert record["provenance_summary"]["exact_match_percent"] == 100
     assert record["seconds"] == 3.5 and record["seconds_per_page"] == 1.25
     assert record["started_at"] <= record["finished_at"]
     assert parsing._read_json(folder / "state.json")["steps"]["parse"]["attempts"] == 2
@@ -389,3 +399,32 @@ def test_timebox_finishes_current_paper_restores_models_and_resumes(tmp_path, mo
     assert (report["status"], report["done"], report["left"]) == ("done", 1, 0)
     assert calls == [entry.name for entry in entries]
     assert events[-1][1] == "load" and not path.exists()
+
+
+def test_provenance_backfills_once_and_force_rebuilds(tmp_path, monkeypatch):
+    folder, library, entries = fixtures(tmp_path, 1)
+    output = entries[0] / "mineru"
+    output.mkdir()
+    working = tmp_path / "working"
+    working.mkdir()
+    fake_runner(working)
+    parsing._unpack(working / "raw/document.zip", output)
+    write_json(output / "parse.json", {
+        "runner_id": parsing.RUNNER, "status": "ok", "input_sha256": SHA,
+    })
+    monkeypatch.setattr(parsing, "invoke", lambda *args: pytest.fail("unexpected MinerU run"))
+    assert not parsing._complete(output, SHA)
+    report = parsing.backfill_provenance(folder, library=library)
+    assert len(report["built"]) == 1 and report["built"][0]["exact_match_percent"] == 100
+    assert parsing._complete(output, SHA)
+    index = output / "provenance.jsonl"
+    original = index.read_bytes()
+    assert parsing.backfill_provenance(folder, library=library)["already_indexed"] == 1
+    assert index.read_bytes() == original
+    assert len(parsing.backfill_provenance(folder, library=library, force=True)["built"]) == 1
+    assert index.read_bytes() == original
+    index.unlink()
+    assert not parsing._complete(output, SHA)
+    report = parsing.parse_run(folder, library=library)
+    assert report["done"] == 0 and report["skipped_already_parsed"] == 1
+    assert parsing._complete(output, SHA)

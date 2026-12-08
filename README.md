@@ -73,6 +73,15 @@ Each successful parse stores `markdown.md`, `middle_json.json`,
 `data/library/<key>/mineru/`. The run's `parse.json` tracks progress.
 Rerunning reuses complete output across runs unless you pass `--force`.
 
+`provenance.jsonl` maps MinerU blocks to PDF pages, bounding boxes, enclosing
+headings, and exact character offsets in the saved Markdown. Unmatched or
+whitespace-normalised blocks retain their PDF location but have null offsets.
+Relocated figures and captions get offsets only when their Markdown has a
+unique, unclaimed literal match.
+The per-paper `parse.json` records coverage and build time. Run
+`research-agent provenance <run-folder> [--force]` to build indexes for
+already parsed PDFs without running MinerU.
+
 ## Running tests
 
 ```powershell

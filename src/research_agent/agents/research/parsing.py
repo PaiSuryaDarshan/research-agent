@@ -15,6 +15,7 @@ from ...pipeline import _now, _read_json, _write_json
 from .fetching import LIBRARY, _library_lock, library_key
 from .models import Candidate
 from .parse_runner import RUNNER, invoke
+from .provenance import INDEX, build_provenance
 
 ARTIFACTS = ("markdown.md", "middle_json.json", "structured_content.json")
 MAX_UNPACKED_BYTES = 500_000_000
@@ -106,16 +107,28 @@ def _unpack(archive: Path, output: Path) -> None:
         raise ParseError("Could not unpack the MinerU ZIP.") from error
 
 
-def _complete(output: Path, input_sha256: str | None) -> bool:
+def _parsed_manifest(output: Path, input_sha256: str | None) -> dict | None:
     if not input_sha256 or not (output / "parse.json").is_file():
-        return False
+        return None
     try:
         record = _read_json(output / "parse.json")
-        return (record["status"] == "ok" and record["runner_id"] == RUNNER
+        if (record["status"] == "ok" and record["runner_id"] == RUNNER
                 and record["input_sha256"] == input_sha256
-                and all((output / name).is_file() and (output / name).stat().st_size for name in ARTIFACTS))
+                and all((output / name).is_file() and (output / name).stat().st_size for name in ARTIFACTS)):
+            return record
     except (OSError, ValueError, TypeError, KeyError):
-        return False
+        pass
+    return None
+
+
+def _has_provenance(output: Path, manifest: dict) -> bool:
+    index = output / INDEX
+    return bool(manifest.get("provenance_summary") and index.is_file() and index.stat().st_size)
+
+
+def _complete(output: Path, input_sha256: str | None) -> bool:
+    manifest = _parsed_manifest(output, input_sha256)
+    return manifest is not None and _has_provenance(output, manifest)
 
 
 def _validated_meta(entry: Path) -> dict:
@@ -175,7 +188,7 @@ def _parse_paper(entry: Path, setup: Path, commit: str) -> dict:
             "seconds_per_page": log.get("seconds_per_page"),
             "started_at": started, "finished_at": _now(), "status": "ok",
         }
-        _write_json(output / "parse.json", record)
+        record["provenance_summary"] = build_provenance(output, record)
         final = entry / "mineru"
         previous = entry / "_mineru-previous"
         if final.exists():
@@ -191,10 +204,39 @@ def _parse_paper(entry: Path, setup: Path, commit: str) -> dict:
     return record
 
 
-def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, recover: bool) -> dict:
+def _entries(folder: Path, library: Path):
     if not (folder / "fetch.json").is_file():
         raise FileNotFoundError("No fetch.json was found for this run.")
     keys = dict.fromkeys(row["key"] for row in _read_json(folder / "fetch.json")["papers"])
+    for key in keys:
+        if not re.fullmatch(r"(?:10\.[0-9]+%2F|arxiv-|openalex-)[a-zA-Z0-9._%~-]+", key) or key.endswith("."):
+            raise ParseError("fetch.json contains an invalid library key. Regenerate the fetch report.")
+        yield library / key
+
+
+def backfill_provenance(folder: Path, *, library: Path = LIBRARY, force: bool = False) -> dict:
+    results = {"built": [], "already_indexed": 0, "not_parsed": 0}
+    with _library_lock(library):
+        for entry in _entries(folder, library):
+            output = entry / "mineru"
+            if not _has_pdf(entry) or not (output / "parse.json").is_file():
+                results["not_parsed"] += 1
+                continue
+            manifest = _parsed_manifest(output, _validated_meta(entry).get("sha256"))
+            if manifest is None:
+                results["not_parsed"] += 1
+            elif not force and _has_provenance(output, manifest):
+                results["already_indexed"] += 1
+            else:
+                try:
+                    summary = build_provenance(output, manifest)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    raise ParseError(f"{entry.name}: {error}") from error
+                results["built"].append({"key": entry.name, **summary})
+    return results
+
+
+def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, recover: bool) -> dict:
     forced = set()
     if force and (previous_report := folder / "parse.json").is_file():
         last = _read_json(previous_report)
@@ -203,10 +245,8 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
     report = {"selected": 0, "done": 0, "skipped_already_parsed": 0, "missing_pdf": 0, "unselected": 0,
               "force": force, "force_completed": [],
               "failed": 0, "current_paper": None, "papers": []}
-    for key in keys:
-        if not re.fullmatch(r"(?:10\.[0-9]+%2F|arxiv-|openalex-)[a-zA-Z0-9._%~-]+", key) or key.endswith("."):
-            raise ParseError("fetch.json contains an invalid library key. Regenerate the fetch report.")
-        entry = library / key
+    for entry in _entries(folder, library):
+        key = entry.name
         current, previous = entry / "mineru", entry / "_mineru-previous"
         if recover and previous.exists():
             if current.exists():
@@ -220,6 +260,9 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
         elif not force or key in forced:
             meta = _validated_meta(entry)
             existing = previous if not current.exists() and previous.exists() else current
+            if recover and (manifest := _parsed_manifest(existing, meta.get("sha256"))) is not None:
+                if not _has_provenance(existing, manifest):
+                    build_provenance(existing, manifest)
             if _complete(existing, meta.get("sha256")):
                 status = "already parsed"
                 report["skipped_already_parsed"] += 1
