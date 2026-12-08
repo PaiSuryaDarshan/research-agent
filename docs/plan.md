@@ -51,7 +51,7 @@ OpenAlex already returns ChemRxiv and other repository papers (D-055); other pre
 - To check: one run's queries step showed 0 calls / 0 tokens (generation skipped, or tokens not recorded).
 
 ## Current step
-Step 7: screening test set. All LLM steps local until step 14 (D-033).
+Step 8 ✅ (full texts: fetch → parse → provenance; D-060 to D-064). Step 7 paused at 7c/7d (D-059). Next: step 9, evidence-ledger schema and per-paper extraction. All LLM steps local until step 14 (D-033).
 
 ## Folder layout
 ```
@@ -77,4 +77,4 @@ research-agent/
 ```
 
 ## How the docs work
-Claude hands over full replacement files for `plan.md`, `design_decisions.md` and `engineering_decisions.md`; I review, place and commit them myself. If an approved Codex job changes a doc instead, Codex commits it with the code (D-047). Either way, Claude updates its claude.ai Project copies to match the repo (D-057).
+Claude writes doc changes as exact edits; Codex applies them word for word at the end of that phase's job, in a separate `docs:` commit. Claude applies the same edits to its own copy and syncs the claude.ai Project Docs. Full rewrites only when I ask or for a big restructure (D-058).

@@ -262,3 +262,21 @@ Newest at the bottom. Never delete an entry: if a decision changes, add a new on
 - **Rejected:** adopting the best grid weights; changing weights by impression
 - **Note (2026-12-01):** grid weights 0.5/0/2/0.5 checked on 4 reference reviews: +5 points (MOF), +5.6 (MLIP reference 1), −2.2 (MLIP Chem Rev), −2 (biomass). Mixed, so the decision stands. Embeddings ≈ neutral.
 - **Date:** 2026-11-30
+
+### D-061 — Full texts: open-access fetch into a DOI-keyed library, drop folder for the rest
+- **Decision:** `research-agent fetch <run>` downloads open-access PDFs for the run's top screened-in papers (include + unsure, foundational first; `--limit 40` is provisional until the second cut of D-054 is designed) into `data/library/<key>/` (key = DOI, else arXiv id, else OpenAlex id), shared across runs and never downloaded twice. It tries every open-access copy OpenAlex lists (repositories before publisher sites, then arXiv), accepts only real PDFs, and is polite (one request at a time per host, delays, retries on 429/5xx). Papers it can't get are listed in `fetch_missing.csv` with a filename; I save them into `data/library/_drop/` and rerun.
+- **Why:** D-008: I have legal access to paywalled papers, so the pipeline fetches what's free and asks me for the rest instead of designing around paywalls. On the first 40-paper run, 16/40 were open access according to OpenAlex and 10 downloaded; the fallback across OA locations recovered 2 papers blocked by publishers.
+- **Rejected:** only the first OA URL (missed blocked copies); scraping publisher sites or other paywall workarounds
+- **Date:** 2026-12-08
+
+### D-062 — Parse each paper once; per-block provenance index
+- **Decision:** `research-agent parse <run>` runs MinerU once per library paper and keeps the outputs (markdown, middle JSON, structured content, parse.json with versions, input sha256 and timing) in `data/library/<key>/mineru/`, reused across runs and re-parsed only with `--force`. Each paper also gets `provenance.jsonl`: one row per block with page, bounding box (normalised to the page, plus page size in PDF points), section path, block type and character offsets into the markdown. A paper counts as parsed only once provenance exists. `research-agent provenance <run>` backfills it without the GPU.
+- **Why:** the evidence ledger and later RAG must point back to the exact spot in the PDF, and MinerU's JSON already holds that, so building the index costs about 0.02 s per paper. Parsing once means every quote check sees the same text even though MinerU varies slightly between runs. On the first 10 papers, 95–100% of body blocks matched the markdown exactly (headers, footers and page numbers are left out of the markdown by design).
+- **Rejected:** re-parsing on every run; changing MinerU to add provenance (not needed)
+- **Date:** 2026-12-08
+
+### D-064 — No separate PDF text-layer library; optional full-text triage dropped for now
+- **Decision:** no PyMuPDF or other text-layer library in Step 8. MinerU's markdown is the text every LLM step reads, and the provenance index (D-062) locates quotes. The optional Qwen triage on introduction + conclusion (old 8c) is dropped for now. Revisit a text layer only if quote checks against MinerU text prove unreliable at the evidence-ledger step; if needed then, use pypdfium2 (Apache/BSD), measured once on the parser-benchmark pages.
+- **Why:** a text layer would only duplicate what MinerU plus provenance already give. PyMuPDF is AGPL, which would bind this public CV repo. Parsing is cheap (about 3 s/page, roughly 25 GPU-minutes for 40 papers), so a triage filter saves little and can only lose papers, and testing it would need a labelled set.
+- **Rejected:** PyMuPDF (AGPL); PyMuPDF inside the MinerU venv (a heavy environment for a millisecond task); Poppler/pdftotext (GPL); Qwen full-text triage
+- **Date:** 2026-12-08

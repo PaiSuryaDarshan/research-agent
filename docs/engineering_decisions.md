@@ -101,3 +101,34 @@ How research-agent is built: stack, repo, workflow. What the system *is* lives i
 - **Why:** decisions D-050 to D-056 were written by Codex and never reached the Project copies, so Claude was working from files missing seven decisions and couldn't hand over safe replacements. Full files are quicker for me to check and drop in than edit lists.
 - **Rejected:** exact edits inside every Codex prompt (D-034; the Project copies drifted); me editing every doc by hand
 - **Date:** 2026-12-01
+
+### D-058 — Doc changes as exact edits applied by Codex; Claude syncs its copy (replaces D-057)
+- **Decision:** Claude writes only the changes to `plan.md`, the decision logs and `inspirations_from_prior_work.md`, as exact edits: append this entry, replace this quoted section with this text, mark D-0xx as replaced by D-0yy. Codex applies them word for word at the end of that phase's job, in a separate `docs:` commit; it never writes doc content itself. A replace edit whose quoted text doesn't match exactly once is skipped and reported. Codex reports the sha256 of each changed file; Claude applies the same edits to its local copy and uploads it to Project Docs. At the start of a session that touches the docs I attach the current `docs/` files; before tagging a release I upload the docs for Claude to check against its copy and Project Docs. Full rewrites happen only when I ask or when a doc needs a big restructure.
+- **Why:** retyping whole files cost Claude output on every change. Closing phase 5c changed about 30 lines but meant retyping about 14,000 tokens, about 90% of it unchanged, and the decision log only grows. Codex reads files cheaply, writes small edits and runs on my Codex plan. D-034 tried edits inside prompts before, but the Project copies drifted; the exact-match rule, the hashes, the sync step and the pre-tag check close that gap.
+- **Rejected:** full replacement files on every change (D-057; the cost grows with the log); Project Docs as the only copy (no edit-in-place, so it still needs full rewrites); separate BAP jobs just for docs
+- **Date:** 2026-12-01
+
+### D-059 — Step 7 paused; Step 8 onwards uses the current local setup
+- **Decision:** Step 7 (screening test set) pauses at its last stage (7c results, 7d production decision) and is finished later. Step 8 onwards runs with the current default local setup (Qwen in LM Studio, same quantisation and settings as now). No model changes until Step 7 is done.
+- **Why:** I'm short on time, and labelling and benchmarking shouldn't hold up the pipeline. Step 8 doesn't depend on screening accuracy: screening already runs and keeps papers when unsure, so the open risk is only how many relevant papers it wrongly drops.
+- **Rejected:** finishing Step 7 before Step 8
+- **Date:** 2026-12-08
+
+### D-060 — MinerU setup copied verbatim from parser-benchmark-reboot and reproduced
+- **Decision:** the MinerU CUDA setup (runner `p2_mineru_standard_cuda`: MinerU 4.2.2, hybrid backend, standard tier, llama.cpp b10000 serving MinerU2.5-Pro-2605-1.2B Q8_0) is copied byte for byte into `mineru_setup/` (19 files, sha256-checked, from parser-benchmark-reboot commit 5d0807a). It runs in its own venv as a subprocess; research-agent's venv gets no heavy dependencies. No submodule and no path dependency on the source repo. Reproduction on the same 44 inputs (`mineru_setup/REPRODUCTION.md`): 44/44 completed; 35/44 outputs byte-identical and the other 9 at 99.5–99.996% markdown similarity; the 26 headline inputs run detached were 3.2% slower than the source (Tier B 3.13 vs 2.80 s/page, Tier C 12.69 vs 12.10 s/page); peak VRAM +5.3 GB.
+- **Why:** MinerU was the best parser in my benchmark (accuracy 0.823, 5.2 s/page on CUDA). Copying instead of rebuilding keeps the measured setup; reproducing it proves the copy works on this machine before anything is built on it.
+- **Rejected:** rebuilding the setup from scratch; linking to the other repo (git submodule or path dependency)
+- **Note:** MinerU output isn't fully deterministic between runs, hence parse-once (D-062). The headline gap (6.68 vs 5.20 s/page) came mostly from the first 3 inputs, which ran inside a Codex turn.
+- **Date:** 2026-12-08
+
+### D-063 — GPU sharing: parse refuses on a busy GPU; LM Studio handling is opt-in; time-boxed calls
+- **Decision:** by default `parse` (alone or inside `run`) never loads or unloads models. If LM Studio or another process holds the GPU, or more than 6 GB is in use, it refuses (exit code 4) and tells me to unload my model and rerun. Automatic unload → MinerU → reload of the same models is kept behind `--manage-lmstudio` (off by default; Hermes never uses it), with `research-agent lmstudio-restore <run>` for recovery. Every subprocess gets stdin closed and a timeout, and on timeout the whole process tree is killed and the MinerU llama-server shut down. Inside `run`, parse is time-boxed so each call fits Hermes's per-command timeout (the skill passes 1,500 s) and `run --resume` continues. Long GPU batches launched from BAP run as detached, resumable background processes with a progress file, because BAP turns end at 10 minutes.
+- **Why:** MinerU needs about 5.5 GB and Qwen needs most of the rest of the 16 GB card, so they can't share it. The first automatic unload/reload job hung for about 70 minutes and left an orphan MinerU server; a refusal with a clear next step can't hang and never leaves Hermes without its model.
+- **Rejected:** automatic unload/reload as the default (hung once, cause unknown); running Qwen and MinerU together (doesn't fit in VRAM); waiting on BAP's own timeout (it didn't catch the hang)
+- **Date:** 2026-12-08
+
+### D-065 — Codex sandbox elevated; per-run pytest temp folders
+- **Decision:** the Codex Windows sandbox runs elevated, and pytest temp folders go per run under `.pytest_runs/` (commit 4a9fca8).
+- **Why:** Python 3.14 creates temp folders with `0o700` permissions, which the unelevated sandbox couldn't read, so tests failed for reasons unrelated to the code.
+- **Rejected:** not recorded
+- **Date:** 2026-12-08
