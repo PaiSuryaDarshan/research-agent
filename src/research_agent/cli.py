@@ -24,6 +24,7 @@ from .benchmark_tools.screening import (
     screening_report, setup_labels, setup_summary,
 )
 from .llm.lmstudio import LMStudioError, local_client
+from .ledger.extraction import NoLoadedModel, extract
 from .ledger.storage import ledger_check
 from .llm.lmstudio_lifecycle import ModelLifecycleError, RestoreError
 from .hermes_timeout import HERMES_SKILL_TIMEOUT
@@ -197,6 +198,35 @@ def _provenance(args: argparse.Namespace) -> int:
     if report["built"]:
         times = [row["build_seconds"] for row in report["built"]]
         print(f"Build seconds per paper: mean {sum(times) / len(times):.3f} | max {max(times):.3f}")
+    return 0
+
+
+def _extract(args: argparse.Namespace) -> int:
+    retry = _folder_command("extract", args.folder)
+    if not (args.folder / "fetch.json").is_file():
+        return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
+    try:
+        report = extract(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run)
+    except NoLoadedModel:
+        print(f"No model loaded in LM Studio. Load Qwen, then run: {retry}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ParseError, LMStudioError) as error:
+        return _error(error, retry)
+    except KeyboardInterrupt:
+        return _error("Extraction interrupted. Saved chunks can be reused.", retry, code=130)
+    if args.dry_run:
+        for paper in report["papers"]:
+            print(f"{paper['paper_key']}: {paper['chunks']} chunk(s), ~{paper['estimated_tokens']} input tokens")
+        print(f"Dry run: {len(report['papers'])} paper(s), {report['chunks_total']} chunk(s), "
+              f"~{report['estimated_tokens']} input tokens (source text only).")
+        return 0
+    print(f"Extraction: {len(report['papers'])} paper(s), {report['chunks_done']}/{report['chunks_total']} chunks, "
+          f"{report['claims_ok']} ok claim(s), {report['claims_flagged']} flagged claim(s).")
+    if report["failures"]:
+        return _error(f"{report['failures']} chunk(s) failed. See extract.json.", retry)
+    if not report["papers"]:
+        return _error("No parsed papers found.", _folder_command("parse", args.folder))
+    print(f"Ledger: {args.folder / 'ledger.jsonl'}")
     return 0
 
 
@@ -785,6 +815,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ledger = commands.add_parser("ledger-check", help="Recheck stored evidence records without an LLM.")
     ledger.add_argument("folder", type=Path)
     ledger.add_argument("--extractor-id", help="Restrict checks and the merged view to this extractor ID.")
+    extraction = commands.add_parser("extract", help="Extract evidence from parsed papers using a loaded Qwen model.")
+    extraction.add_argument("folder", type=Path)
+    extraction.add_argument("--limit", type=int, metavar="N", help="Consider at most N parsed papers.")
+    extraction.add_argument("--force", action="store_true", help="Re-extract cached papers.")
+    extraction.add_argument("--dry-run", action="store_true", help="List chunks and estimated tokens without model calls.")
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -843,6 +878,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _provenance(args)
     if args.command == "ledger-check":
         return _ledger_check(args)
+    if args.command == "extract":
+        return _extract(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

@@ -109,12 +109,16 @@ def quote_values(quote: str) -> set[Decimal]:
     return values
 
 
-def check_record(record: LedgerRecord, markdown: str, blocks: list[dict]) -> LedgerRecord:
-    match = find_quote(markdown, record.quote)
+def check_record(record: LedgerRecord, markdown: str, blocks: list[dict],
+                 *, md_range: tuple[int, int] | None = None, require_exact: bool = False) -> LedgerRecord:
+    start, end = md_range or (0, len(markdown))
+    match = find_quote(markdown[start:end], record.quote)
+    if match is not None:
+        match = QuoteMatch(start + match.start, start + match.end, match.mode)
     location, resolved = resolve_location(match, markdown, blocks)
     values = quote_values(record.quote) if record.numbers else set()
     checks = Checks(
-        quote_found=match is not None,
+        quote_found=match is not None and (not require_exact or match.mode == "exact"),
         numbers_in_quote=all(number.value in values for number in record.numbers),
         units_valid=all(valid_unit(number.unit) for number in record.numbers),
         location_resolved=resolved,

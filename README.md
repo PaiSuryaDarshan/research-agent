@@ -83,6 +83,12 @@ already parsed PDFs without running MinerU.
 
 ## Evidence ledger (v0)
 
+### Extraction
+
+Load Qwen in LM Studio yourself, then run `research-agent extract <run folder>`. Extraction reads MinerU's indexed text in section-sized chunks and checks each claim against its source. It retries failed checks once and keeps unresolved claims flagged. Each paper's records are stored under `data/library/<key>/ledger/`. The run contains `extract.json` for progress and `ledger.jsonl` plus `ledger_manifest.json` for the merged records and their sources.
+
+Rerun the same command to continue from saved chunks. Use `--limit N` to consider the first N parsed papers, `--force` to rebuild the selected papers, or `--dry-run` to list chunk and token estimates without calling LM Studio.
+
 Each JSONL row describes one claim. The draft schema lives in
 [ledger/schema.py](src/research_agent/ledger/schema.py).
 
