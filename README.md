@@ -40,11 +40,19 @@ and drop-folder results.
 
 ## Parsing full texts (MinerU)
 
-Build the copied setup as described in [the MinerU reproduction report](mineru_setup/REPRODUCTION.md),
-then unload LM Studio models and stop other GPU inference tools. Run
+Build the copied setup as described in [the MinerU reproduction report](mineru_setup/REPRODUCTION.md)
+and stop other GPU inference tools. Run
 `research-agent parse <run-folder> --dry-run` to see which library PDFs would
 be parsed, or `research-agent parse <run-folder> --limit 5` to parse up to five.
 Run long batches in a terminal outside the 10-minute BAP job.
+
+Parse saves the loaded LM Studio model settings, unloads the models, and
+reloads and verifies them when MinerU exits. LM Studio can stay open. Use
+`--no-lmstudio` to keep manual GPU management. If a parse was interrupted
+and left `lmstudio_restore.json`, run
+`research-agent lmstudio-restore <run-folder>`. If the installed tools
+cannot report settings needed for an exact restore, parse leaves the models
+loaded and asks you to unload them by hand.
 
 Each successful parse stores `markdown.md`, `middle_json.json`,
 `structured_content.json`, and provenance in

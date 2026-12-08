@@ -12,7 +12,7 @@ from .agents.research.discovery import discover, save_run
 from .agents.research.fetching import fetch_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.parsing import ParseError, parse_run
+from .agents.research.parsing import ParseError, parse_run, restore_run_models
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
@@ -23,6 +23,7 @@ from .benchmark_tools.screening import (
     screening_report, setup_labels, setup_summary,
 )
 from .llm.lmstudio import LMStudioError, local_client
+from .llm.lmstudio_lifecycle import ModelLifecycleError, RestoreError
 from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed
 
 
@@ -123,16 +124,21 @@ def _parse(args: argparse.Namespace) -> int:
     flags = " --force" if args.force else ""
     if args.dry_run:
         flags += " --dry-run"
+    if args.no_lmstudio:
+        flags += " --no-lmstudio"
     if args.limit is not None:
         flags += f" --limit {max(1, args.limit)}"
     retry = _folder_command("parse", args.folder, flags=flags)
     if not (args.folder / "fetch.json").is_file():
         return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
     try:
-        report = parse_run(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run)
+        report = parse_run(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run,
+                           no_lmstudio=args.no_lmstudio)
     except KeyboardInterrupt:
         return _error("Parsing interrupted.", retry, code=130)
-    except (ParseError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except RestoreError as error:
+        return _restore_error(error, args.folder)
+    except (ParseError, ModelLifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         return _error(error, retry)
     if args.dry_run:
         print(f"Would parse {report['selected']} PDF(s).")
@@ -145,6 +151,26 @@ def _parse(args: argparse.Namespace) -> int:
     print(f"Already parsed {report['skipped_already_parsed']} | Missing PDF {report['missing_pdf']}")
     if report["missing_pdf"]:
         print(f"Next: {_folder_command('fetch', args.folder)}")
+    return 0
+
+
+def _restore_error(error: RestoreError, folder: Path) -> int:
+    result = _error(error, _folder_command("lmstudio-restore", folder))
+    if error.commands:
+        print("Manual PowerShell commands for missing instances", file=sys.stderr)
+        for command in error.commands:
+            quoted = ["'" + arg.replace("'", "''") + "'" for arg in command[2:]]
+            print("lms load " + " ".join(quoted), file=sys.stderr)
+    return result
+
+
+def _lmstudio_restore(args: argparse.Namespace) -> int:
+    try:
+        restore_run_models(args.folder)
+    except RestoreError as error:
+        return _restore_error(error, args.folder)
+    except (ModelLifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return _error(error, _folder_command("lmstudio-restore", args.folder))
     return 0
 
 
@@ -640,6 +666,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parsing.add_argument("--limit", type=int, metavar="N", help="Maximum PDFs to parse.")
     parsing.add_argument("--force", action="store_true", help="Replace complete MinerU output.")
     parsing.add_argument("--dry-run", action="store_true", help="List selected PDFs without starting MinerU.")
+    parsing.add_argument("--no-lmstudio", action="store_true", help="Refuse GPU conflicts without unloading LM Studio.")
+    restore = commands.add_parser("lmstudio-restore", help="Restore LM Studio models saved by an interrupted parse.")
+    restore.add_argument("folder", type=Path)
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -692,6 +721,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fetch(args)
     if args.command == "parse":
         return _parse(args)
+    if args.command == "lmstudio-restore":
+        return _lmstudio_restore(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

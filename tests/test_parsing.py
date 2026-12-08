@@ -8,6 +8,7 @@ import pytest
 
 from research_agent import cli
 from research_agent.agents.research import parse_runner, parsing
+from research_agent.llm import lmstudio_lifecycle
 
 PDF = b"%PDF-fake"
 SHA = hashlib.sha256(PDF).hexdigest()
@@ -60,6 +61,7 @@ def fake_commands(monkeypatch, *, vram="2500", processes="No running processes f
         return vram if "--query-gpu=memory.used" in command else processes
 
     monkeypatch.setattr(parsing.subprocess, "check_output", check_output)
+    monkeypatch.setattr(lmstudio_lifecycle.shutil, "which", lambda _: None)
 
 
 def test_selection_dry_run_force_and_limit(tmp_path, monkeypatch):
@@ -76,6 +78,7 @@ def test_selection_dry_run_force_and_limit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(parsing.subprocess, "check_output", forbidden)
     monkeypatch.setattr(parsing, "invoke", forbidden)
+    monkeypatch.setattr(lmstudio_lifecycle.shutil, "which", forbidden)
     result = parsing.parse_run(folder, library=library, dry_run=True, limit=1)
     assert result["selected"] == result["missing_pdf"] == result["skipped_already_parsed"] == 1
     assert [row["key"] for row in result["papers"] if row["status"] == "pending"] == [entries[2].name]
@@ -89,7 +92,7 @@ def test_gpu_guard_and_next_command(tmp_path, monkeypatch, capsys, vram, process
     folder, library, _ = fixtures(tmp_path)
     fake_commands(monkeypatch, vram=vram, processes=processes)
     monkeypatch.setattr(cli, "parse_run", lambda path, **kwargs: parsing.parse_run(path, library=library, **kwargs))
-    assert cli.main(["parse", str(folder)]) == 2
+    assert cli.main(["parse", str(folder), "--no-lmstudio"]) == 2
     message = capsys.readouterr().err
     assert "lms unload --all" in message
     assert "Next: research-agent parse" in message
@@ -218,3 +221,147 @@ def test_owned_server_cleanup_on_subprocess_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(parse_runner.subprocess, "Popen", popen)
     assert parse_runner.invoke(setup, tmp_path / "paper.pdf", output) == 1
     assert events == ["open job", "start runner", "close job (kills server)"]
+
+
+LOADED_MODEL = {
+    "modelKey": "local/qwen", "path": "local/qwen/Qwen.gguf",
+    "identifier": "hermes-qwen", "contextLength": 32768, "parallel": 2,
+    "ttlMs": 90000, "loadConfig": {"gpu": {"ratio": 0.75}},
+}
+
+
+def fake_lms(monkeypatch, folder, *, reload_fails=False, processes="", vrams=None,
+             model=LOADED_MODEL, reloaded=None):
+    events = []
+    loaded = [model]
+    vrams = iter(vrams or ())
+    path = folder / lmstudio_lifecycle.RESTORE_FILE
+
+    def command(args, **kwargs):
+        if args[0] == "nvidia-smi":
+            if "--query-gpu=memory.used" in args:
+                events.append("vram")
+                return next(vrams, "1000" if not loaded else "2000")
+            return processes
+        if args[0] == "git":
+            return COMMIT
+        assert args[0] == "lms"
+        if args[1:] == ["ps", "--json"]:
+            return json.dumps(loaded)
+        if args[1:] == ["unload", "--all"]:
+            assert path.is_file()
+            assert parsing._read_json(path)["models"][0]["gpu"] == "0.75"
+            events.append("unload")
+            loaded.clear()
+            return ""
+        assert args[1] == "load"
+        events.append(args)
+        if reload_fails:
+            raise lmstudio_lifecycle.subprocess.CalledProcessError(1, args)
+        loaded.append(model if reloaded is None else reloaded)
+        return ""
+
+    monkeypatch.setattr(lmstudio_lifecycle.shutil, "which", lambda _: "lms")
+    monkeypatch.setattr(parsing.subprocess, "check_output", command)
+    return events, path
+
+
+@pytest.mark.parametrize("failure", [None, "exit", "interrupt"])
+def test_lmstudio_restores_even_after_parse_failure(tmp_path, monkeypatch, failure):
+    folder, library, entries = fixtures(tmp_path, 1)
+    events, path = fake_lms(monkeypatch, folder, vrams=["8500", "8000", "2000"])
+    monkeypatch.setattr(parsing, "sleep", lambda _: None)
+
+    def mineru(setup, pdf, output):
+        events.append("mineru")
+        assert path.is_file()
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "exit":
+            return 1
+        return fake_runner(output)
+
+    monkeypatch.setattr(parsing, "invoke", mineru)
+    if failure:
+        with pytest.raises(KeyboardInterrupt if failure == "interrupt" else parsing.ParseError):
+            parsing.parse_run(folder, library=library)
+    else:
+        assert parsing.parse_run(folder, library=library)["done"] == 1
+    assert (entries[0] / "mineru").exists() == (failure is None)
+    assert not path.exists()
+    assert events == ["vram", "unload", "vram", "vram", "mineru", [
+        "lms", "load", "--yes", "--identifier", "hermes-qwen", "--context-length", "32768",
+        "--gpu", "0.75", "--parallel", "2", "--ttl", "90", "--", "local/qwen",
+    ]]
+
+
+def test_failed_restore_prints_manual_commands_and_keeps_file(tmp_path, monkeypatch, capsys):
+    folder, library, _ = fixtures(tmp_path, 1)
+    _, path = fake_lms(monkeypatch, folder, reload_fails=True)
+    monkeypatch.setattr(parsing, "invoke", lambda setup, pdf, output: fake_runner(output))
+    monkeypatch.setattr(cli, "parse_run", lambda folder, **kw: parsing.parse_run(folder, library=library, **kw))
+    assert cli.main(["parse", str(folder)]) == 2
+    message = capsys.readouterr().err
+    assert "Next: research-agent lmstudio-restore" in message
+    assert "lms load '--yes' '--identifier' 'hermes-qwen' '--context-length' '32768' '--gpu' '0.75'" in message
+    assert path.is_file()
+
+
+def test_manual_restore_command(tmp_path, monkeypatch):
+    folder, library, _ = fixtures(tmp_path, 1)
+    events, path = fake_lms(monkeypatch, folder)
+    models = lmstudio_lifecycle._snapshot("lms")
+    write_json(path, {"models": models})
+    monkeypatch.setattr(cli, "restore_run_models", lambda folder: parsing.restore_run_models(folder, library=library))
+    assert cli.main(["lmstudio-restore", str(folder)]) == 0
+    assert not path.exists()
+    assert events == []
+
+
+def test_custom_engine_config_and_context_are_verified(tmp_path, monkeypatch):
+    folder, library, _ = fixtures(tmp_path, 1)
+    saved = LOADED_MODEL | {"engineConfigFileEnabled": True, "loadConfig": {
+        "gpu": {"ratio": 0.75}, "engineConfigFileContents": '{"example": true}\n',
+        "engineCwd": str(folder),
+    }}
+    events, path = fake_lms(monkeypatch, folder, model=saved, reloaded=saved | {"contextLength": 4096})
+    monkeypatch.setattr(parsing, "invoke", lambda setup, pdf, output: fake_runner(output))
+    with pytest.raises(lmstudio_lifecycle.RestoreError, match="hermes-qwen"):
+        parsing.parse_run(folder, library=library)
+    command = events[-1]
+    engine = Path(command[command.index("--engine-config-file") + 1])
+    assert engine.read_bytes() == b'{"example": true}\n'
+    assert command[command.index("--engine-cwd") + 1] == str(folder)
+    assert path.is_file()
+
+
+@pytest.mark.parametrize("process,fail", [("", False), ("LM Studio.exe", True), ("python.exe", True)])
+def test_missing_lms_and_other_gpu_users(tmp_path, monkeypatch, process, fail):
+    folder, library, _ = fixtures(tmp_path, 1)
+    fake_commands(monkeypatch, processes=process)
+    monkeypatch.setattr(parsing, "invoke", lambda setup, pdf, output: fake_runner(output))
+    if fail:
+        with pytest.raises(parsing.ParseError, match="Install or enable the lms CLI"):
+            parsing.parse_run(folder, library=library)
+    else:
+        assert parsing.parse_run(folder, library=library)["done"] == 1
+
+
+def test_other_gpu_user_is_refused_after_unload(tmp_path, monkeypatch):
+    folder, library, _ = fixtures(tmp_path, 1)
+    events, path = fake_lms(monkeypatch, folder, processes="python.exe")
+    with pytest.raises(parsing.ParseError, match="python.exe"):
+        parsing.parse_run(folder, library=library)
+    assert events[-1][1] == "load"
+    assert not path.exists()
+
+
+def test_lms_snapshot_supplements_gpu_and_refuses_missing_ratio(monkeypatch):
+    listing = {k: v for k, v in LOADED_MODEL.items() if k != "loadConfig"}
+    monkeypatch.setattr(lmstudio_lifecycle, "_ps", lambda _: [listing])
+    extra = {"identifier": "hermes-qwen", "loadConfig": {"gpu": {"ratio": "max"}}}
+    monkeypatch.setattr(lmstudio_lifecycle, "_sdk_config", lambda _: [extra])
+    assert lmstudio_lifecycle._snapshot("lms")[0]["gpu"] == "1"
+    extra["loadConfig"] = {}
+    with pytest.raises(lmstudio_lifecycle.ModelLifecycleError, match="exact GPU offload ratio"):
+        lmstudio_lifecycle._snapshot("lms")

@@ -6,9 +6,10 @@ import stat
 import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from zipfile import BadZipFile, ZipFile
 
+from ...llm.lmstudio_lifecycle import ModelLifecycleError, mineru_gpu, restore_models
 from ...pipeline import _now, _read_json, _write_json
 from .fetching import LIBRARY, _library_lock, library_key
 from .models import Candidate
@@ -22,25 +23,51 @@ class ParseError(Exception):
     """A parse error with context safe to print on the CLI."""
 
 
-def _gpu_guard() -> None:
+def restore_run_models(folder: Path, *, library: Path = LIBRARY) -> None:
+    with _library_lock(library):
+        restore_models(folder)
+
+
+def _gpu_state(deadline: float | None = None) -> tuple[int, str]:
+    def timeout() -> float:
+        return 10 if deadline is None else min(10, max(0.001, deadline - monotonic()))
+
     try:
         memory = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True, stderr=subprocess.DEVNULL, timeout=10,
+            text=True, stderr=subprocess.DEVNULL, timeout=timeout(),
         )
         processes = subprocess.check_output(
-            ["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=10,
+            ["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=timeout(),
         )
         usage = [int(line) for line in memory.splitlines()]
         if not usage:
             raise ValueError("empty GPU response")
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise ParseError("Could not check GPU usage. Make sure nvidia-smi is available on PATH.") from error
-    busy = re.search(r"(?i)\b(?:lm[\s_-]*studio|lms|ollama|llama-server)(?:\.exe)?\b", processes)
-    if max(usage) > 6000 or busy:
-        detail = f"GPU in use ({max(usage)} MiB VRAM)"
+    return max(usage), processes
+
+
+def _gpu_guard(*, lmstudio_empty: bool = False, lms_missing: bool = False,
+               deadline: float | None = None, baseline: int | None = None) -> None:
+    while True:
+        usage, processes = _gpu_state(deadline)
+        lmstudio = re.search(r"(?i)\b(?:lm[\s_-]*studio|lms)(?:\.exe)?\b", processes)
+        other = re.search(r"(?i)\b(?:ollama|llama-server|pythonw?)(?:\.exe)?\b", processes)
+        busy = other or (lmstudio if not lmstudio_empty else None)
+        if usage <= 6000 and not busy and (baseline is None or usage < baseline):
+            return
+        if not busy and deadline is not None and monotonic() < deadline:
+            sleep(min(1, max(0, deadline - monotonic())))
+            continue
+        detail = f"GPU in use ({usage} MiB VRAM)"
         if busy:
             detail += f", competing process {busy.group()}"
+        elif baseline is not None and usage >= baseline:
+            detail += f", usage did not fall below the {baseline} MiB pre-unload baseline"
+        if lms_missing:
+            raise ParseError(f"{detail}. Install or enable the lms CLI, or unload LM Studio models by hand "
+                             "and stop other GPU tools.")
         raise ParseError(f"{detail}. Unload LM Studio models (lms unload --all) and stop other GPU tools.")
 
 
@@ -233,7 +260,8 @@ def _update_state(folder: Path, report: dict) -> None:
 
 
 def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mineru_setup"),
-              limit: int | None = None, force: bool = False, dry_run: bool = False) -> dict:
+              limit: int | None = None, force: bool = False, dry_run: bool = False,
+              no_lmstudio: bool = False) -> dict:
     if limit is not None and limit < 1:
         raise ParseError("--limit must be at least 1.")
     if dry_run:
@@ -247,29 +275,9 @@ def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mine
         _checkpoint(folder, report, began, status="running")
         try:
             if report["selected"]:
-                _gpu_guard()
-                commit = subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"], cwd=setup, text=True, stderr=subprocess.DEVNULL,
-                ).strip()
-                for row in report["papers"]:
-                    if row["status"] != "pending":
-                        continue
-                    report["current_paper"] = row["key"]
-                    _checkpoint(folder, report, began, status="running")
-                    try:
-                        result = _parse_paper(library / row["key"], setup, commit)
-                    except (ParseError, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as error:
-                        reason = "Interrupted" if isinstance(error, KeyboardInterrupt) else str(error)
-                        row.update(status="failed", reason=reason)
-                        report["failed"] += 1
-                        if isinstance(error, KeyboardInterrupt):
-                            raise
-                        raise ParseError(f"{row['key']}: {reason}") from error
-                    row.update(status="done", seconds_per_page=result["seconds_per_page"])
-                    report["done"] += 1
-                    report["current_paper"] = None
-                    _checkpoint(folder, report, began, status="running")
-        except (ParseError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+                with mineru_gpu(folder, manage=not no_lmstudio, check=_gpu_guard, measure=_gpu_state):
+                    _parse_selected(folder, library, setup, report, began)
+        except (ParseError, ModelLifecycleError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             report["error"] = str(error) or "Interrupted"
             report["current_paper"] = None
             _checkpoint(folder, report, began, status="failed")
@@ -278,3 +286,27 @@ def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mine
         _checkpoint(folder, report, began, status="done")
         _update_state(folder, report)
         return report
+
+
+def _parse_selected(folder: Path, library: Path, setup: Path, report: dict, began: float) -> None:
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=setup, text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+    for row in report["papers"]:
+        if row["status"] != "pending":
+            continue
+        report["current_paper"] = row["key"]
+        _checkpoint(folder, report, began, status="running")
+        try:
+            result = _parse_paper(library / row["key"], setup, commit)
+        except (ParseError, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as error:
+            reason = "Interrupted" if isinstance(error, KeyboardInterrupt) else str(error)
+            row.update(status="failed", reason=reason)
+            report["failed"] += 1
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            raise ParseError(f"{row['key']}: {reason}") from error
+        row.update(status="done", seconds_per_page=result["seconds_per_page"])
+        report["done"] += 1
+        report["current_paper"] = None
+        _checkpoint(folder, report, began, status="running")
