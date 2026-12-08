@@ -24,6 +24,7 @@ from .benchmark_tools.screening import (
     screening_report, setup_labels, setup_summary,
 )
 from .llm.lmstudio import LMStudioError, local_client
+from .ledger.storage import ledger_check
 from .llm.lmstudio_lifecycle import ModelLifecycleError, RestoreError
 from .hermes_timeout import HERMES_SKILL_TIMEOUT
 from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed, _read_json
@@ -196,6 +197,21 @@ def _provenance(args: argparse.Namespace) -> int:
     if report["built"]:
         times = [row["build_seconds"] for row in report["built"]]
         print(f"Build seconds per paper: mean {sum(times) / len(times):.3f} | max {max(times):.3f}")
+    return 0
+
+
+def _ledger_check(args: argparse.Namespace) -> int:
+    if not (args.folder / "fetch.json").is_file():
+        return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
+    retry = _folder_command("ledger-check", args.folder)
+    try:
+        report = ledger_check(args.folder, extractor_id=args.extractor_id)
+    except (ParseError, OSError, ValueError, KeyError, TypeError) as error:
+        return _error(error, retry)
+    print(f"Checked {report['records']} record(s) from {report['sources']} file(s); "
+          f"{report['flagged']} flagged.")
+    print("Flags: " + (", ".join(f"{key}={value}" for key, value in sorted(report["flags"].items())) or "none"))
+    print(f"View: {args.folder / 'ledger.jsonl'} | Sources: {args.folder / 'ledger_manifest.json'}")
     return 0
 
 
@@ -766,6 +782,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     provenance = commands.add_parser("provenance", help="Index existing MinerU outputs without running MinerU.")
     provenance.add_argument("folder", type=Path)
     provenance.add_argument("--force", action="store_true", help="Rebuild existing provenance indexes.")
+    ledger = commands.add_parser("ledger-check", help="Recheck stored evidence records without an LLM.")
+    ledger.add_argument("folder", type=Path)
+    ledger.add_argument("--extractor-id", help="Restrict checks and the merged view to this extractor ID.")
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -822,6 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _lmstudio_restore(args)
     if args.command == "provenance":
         return _provenance(args)
+    if args.command == "ledger-check":
+        return _ledger_check(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

@@ -81,6 +81,26 @@ The per-paper `parse.json` records coverage and build time. Run
 `research-agent provenance <run-folder> [--force]` to build indexes for
 already parsed PDFs without running MinerU.
 
+## Evidence ledger (v0)
+
+Each JSONL row describes one claim. The draft schema lives in
+[ledger/schema.py](src/research_agent/ledger/schema.py).
+
+| Fields | Contents |
+| --- | --- |
+| `schema_version`, `record_id`, `paper_key`, `doi` | `ledger-v0` and stable claim and paper identifiers |
+| `claim`, `claim_type`, `method` | Self-contained claim, category, and brief method |
+| `quote`, `quote_location` | Extracted quote and exact or normalised match with Markdown offsets, block IDs, pages, section path, and boxes |
+| `numbers`, `conditions` | Values, units, quantities, optional uncertainties, and experimental or computational context |
+| `extractor` | Model, quantisation, prompt hash, and extraction time |
+| `checks`, `flags`, `status` | Deterministic check results and review status |
+
+Library records live in `data/library/<key>/ledger/<extractor_id>.jsonl`.
+Run `research-agent ledger-check <run-folder>` to recheck existing records
+and refresh `ledger.jsonl` and its source list, `ledger_manifest.json`.
+Use `--extractor-id` to select one extractor's records. For a normalised
+match, the offsets identify the verbatim span in the saved Markdown.
+
 ## Running tests
 
 ```powershell
