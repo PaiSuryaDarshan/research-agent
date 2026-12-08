@@ -1,0 +1,280 @@
+import hashlib
+import json
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import TemporaryDirectory
+from time import monotonic
+from zipfile import BadZipFile, ZipFile
+
+from ...pipeline import _now, _read_json, _write_json
+from .fetching import LIBRARY, _library_lock, library_key
+from .models import Candidate
+from .parse_runner import RUNNER, invoke
+
+ARTIFACTS = ("markdown.md", "middle_json.json", "structured_content.json")
+MAX_UNPACKED_BYTES = 500_000_000
+
+
+class ParseError(Exception):
+    """A parse error with context safe to print on the CLI."""
+
+
+def _gpu_guard() -> None:
+    try:
+        memory = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        processes = subprocess.check_output(
+            ["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        usage = [int(line) for line in memory.splitlines()]
+        if not usage:
+            raise ValueError("empty GPU response")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise ParseError("Could not check GPU usage. Make sure nvidia-smi is available on PATH.") from error
+    busy = re.search(r"(?i)\b(?:lm[\s_-]*studio|lms|ollama|llama-server)(?:\.exe)?\b", processes)
+    if max(usage) > 6000 or busy:
+        detail = f"GPU in use ({max(usage)} MiB VRAM)"
+        if busy:
+            detail += f", competing process {busy.group()}"
+        raise ParseError(f"{detail}. Unload LM Studio models (lms unload --all) and stop other GPU tools.")
+
+
+def _unpack(archive: Path, output: Path) -> None:
+    try:
+        with ZipFile(archive) as zipped:
+            members = {}
+            total = 0
+            for item in zipped.infolist():
+                name = item.orig_filename.replace("\\", "/")
+                path = PurePosixPath(name)
+                if (path.is_absolute() or PureWindowsPath(name).drive or ".." in path.parts
+                        or "\x00" in name or stat.S_ISLNK(item.external_attr >> 16)):
+                    raise ParseError("Unsafe path in MinerU ZIP.")
+                total += item.file_size
+                if total > MAX_UNPACKED_BYTES:
+                    raise ParseError("MinerU ZIP exceeds the 500 MB unpacked limit.")
+                if path.name in ARTIFACTS and not item.is_dir():
+                    if path.name in members:
+                        raise ParseError(f"Duplicate {path.name} in MinerU ZIP.")
+                    members[path.name] = item
+            if members.keys() != set(ARTIFACTS):
+                raise ParseError("MinerU ZIP is missing required artifacts.")
+            for name, item in members.items():
+                with zipped.open(item) as source, (output / name).open("wb") as target:
+                    size = 0
+                    while chunk := source.read(64 * 1024):
+                        size += len(chunk)
+                        if size > item.file_size:
+                            raise ParseError("MinerU ZIP entry exceeded its declared size.")
+                        target.write(chunk)
+                    if not size:
+                        raise ParseError(f"Empty {name} in MinerU ZIP.")
+    except (BadZipFile, RuntimeError, NotImplementedError) as error:
+        raise ParseError("Could not unpack the MinerU ZIP.") from error
+
+
+def _complete(output: Path, input_sha256: str | None) -> bool:
+    if not input_sha256 or not (output / "parse.json").is_file():
+        return False
+    try:
+        record = _read_json(output / "parse.json")
+        return (record["status"] == "ok" and record["runner_id"] == RUNNER
+                and record["input_sha256"] == input_sha256
+                and all((output / name).is_file() and (output / name).stat().st_size for name in ARTIFACTS))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _validated_meta(entry: Path) -> dict:
+    meta = _read_json(entry / "meta.json")
+    identity = Candidate.model_construct(
+        doi=meta.get("doi"), abstract=None,
+        openalex_id=meta.get("openalex_id") or "",
+        preprint_ids=[meta["arxiv_id"]] if meta.get("arxiv_id") else [],
+    )
+    if meta.get("key") != entry.name or library_key(identity) != entry.name:
+        raise ParseError(f"The library metadata does not match key {entry.name}. Check the PDF and meta.json.")
+    return meta
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _has_pdf(entry: Path) -> bool:
+    try:
+        return stat.S_ISREG((entry / "paper.pdf").stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _parse_paper(entry: Path, setup: Path, commit: str) -> dict:
+    pdf = entry / "paper.pdf"
+    sha = _validated_meta(entry).get("sha256")
+    if not sha or _digest(pdf) != sha:
+        raise ParseError("paper.pdf SHA-256 does not match meta.json. Restore the original library PDF.")
+    started = _now()
+    start = monotonic()
+    with TemporaryDirectory(prefix="_mineru-stage-", dir=entry) as directory:
+        staging = Path(directory)
+        working = staging / "runner"
+        working.mkdir()
+        code = invoke(setup, pdf, working)
+        log = _read_json(working / "run.json") if (working / "run.json").is_file() else {}
+        if code or log.get("status") != "ok" or not log.get("cuda_verified"):
+            detail = log.get("error") or f"exit {code}, status {log.get('status', 'unavailable')}"
+            raise ParseError(f"MinerU did not complete on CUDA ({detail}). Check the copied setup.")
+        if log.get("input_sha256") != sha or _digest(pdf) != sha:
+            raise ParseError("MinerU input SHA-256 does not match meta.json. Restore the original library PDF.")
+        if log.get("runner_id") != RUNNER or type(log.get("page_count")) is not int or log["page_count"] < 1:
+            raise ParseError("MinerU returned invalid runner or page provenance.")
+        output = staging / "mineru"
+        output.mkdir()
+        _unpack(working / "raw/document.zip", output)
+        versions = log.get("package_versions") or {}
+        record = {
+            "runner_id": RUNNER, "mineru_setup_commit": commit,
+            "versions": {"mineru": versions.get("mineru"), "torch": versions.get("torch"),
+                         "llama.cpp": log.get("llama_build")},
+            "input_sha256": sha, "pages": log["page_count"],
+            "seconds": log.get("wall_seconds", monotonic() - start),
+            "seconds_per_page": log.get("seconds_per_page"),
+            "started_at": started, "finished_at": _now(), "status": "ok",
+        }
+        _write_json(output / "parse.json", record)
+        final = entry / "mineru"
+        previous = entry / "_mineru-previous"
+        if final.exists():
+            final.rename(previous)
+        try:
+            output.rename(final)
+        except BaseException:
+            if previous.exists() and not final.exists():
+                previous.rename(final)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+    return record
+
+
+def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, recover: bool) -> dict:
+    if not (folder / "fetch.json").is_file():
+        raise FileNotFoundError("No fetch.json was found for this run.")
+    keys = dict.fromkeys(row["key"] for row in _read_json(folder / "fetch.json")["papers"])
+    report = {"selected": 0, "done": 0, "skipped_already_parsed": 0, "missing_pdf": 0,
+              "failed": 0, "current_paper": None, "papers": []}
+    for key in keys:
+        if not re.fullmatch(r"(?:10\.[0-9]+%2F|arxiv-|openalex-)[a-zA-Z0-9._%~-]+", key) or key.endswith("."):
+            raise ParseError("fetch.json contains an invalid library key. Regenerate the fetch report.")
+        entry = library / key
+        current, previous = entry / "mineru", entry / "_mineru-previous"
+        if recover and previous.exists():
+            if current.exists():
+                shutil.rmtree(previous)
+            else:
+                previous.rename(current)
+        status = "pending"
+        if not _has_pdf(entry):
+            status = "missing PDF"
+            report["missing_pdf"] += 1
+        elif not force:
+            meta = _validated_meta(entry)
+            existing = previous if not current.exists() and previous.exists() else current
+            if _complete(existing, meta.get("sha256")):
+                status = "already parsed"
+                report["skipped_already_parsed"] += 1
+        if status == "pending":
+            if limit is not None and report["selected"] >= limit:
+                continue
+            report["selected"] += 1
+        row = {"key": key, "status": status}
+        if status == "pending" and (current / "parse.json").is_file():
+            try:
+                saved = _read_json(current / "parse.json")
+                if isinstance(saved, dict) and type(saved.get("pages")) is int and saved["pages"] > 0:
+                    row["pages"] = saved["pages"]
+            except (OSError, ValueError):
+                pass
+        report["papers"].append(row)
+    return report
+
+
+def _checkpoint(folder: Path, report: dict, started: float, *, status: str) -> None:
+    report.update(status=status, finished_at=None if status == "running" else _now(),
+                  seconds=monotonic() - started)
+    _write_json(folder / "parse.json", report)
+
+
+def _update_state(folder: Path, report: dict) -> None:
+    path = folder / "state.json"
+    if path.is_file():
+        state = _read_json(path)
+        step = state["steps"].setdefault("parse", {})
+        step.update(
+            status=report["status"], error=report.get("error"), attempts=step.get("attempts", 0) + 1,
+            total_attempts=step.get("total_attempts", step.get("attempts", 0)) + 1,
+            started_at=report["started_at"], finished_at=report["finished_at"],
+            seconds=step.get("seconds", 0) + report["seconds"], paths={"parse": "parse.json"},
+        )
+        if "step_order" in state and "parse" not in state["step_order"]:
+            state["step_order"].append("parse")
+        state["updated_at"] = report["finished_at"]
+        _write_json(path, state)
+    elif (path := folder / "run.json").is_file():
+        state = _read_json(path)
+        state["parse"] = {key: report[key] for key in ("status", "started_at", "finished_at", "seconds")}
+        _write_json(path, state)
+
+
+def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mineru_setup"),
+              limit: int | None = None, force: bool = False, dry_run: bool = False) -> dict:
+    if limit is not None and limit < 1:
+        raise ParseError("--limit must be at least 1.")
+    if dry_run:
+        return _selection(folder, library, limit, force, recover=False)
+    began, started_at = monotonic(), _now()
+    library, setup = library.resolve(), setup.resolve()
+    library.mkdir(parents=True, exist_ok=True)
+    with _library_lock(library):
+        report = _selection(folder, library, limit, force, recover=True)
+        report["started_at"] = started_at
+        _checkpoint(folder, report, began, status="running")
+        try:
+            if report["selected"]:
+                _gpu_guard()
+                commit = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=setup, text=True, stderr=subprocess.DEVNULL,
+                ).strip()
+                for row in report["papers"]:
+                    if row["status"] != "pending":
+                        continue
+                    report["current_paper"] = row["key"]
+                    _checkpoint(folder, report, began, status="running")
+                    try:
+                        result = _parse_paper(library / row["key"], setup, commit)
+                    except (ParseError, OSError, ValueError, TypeError, KeyError, KeyboardInterrupt) as error:
+                        reason = "Interrupted" if isinstance(error, KeyboardInterrupt) else str(error)
+                        row.update(status="failed", reason=reason)
+                        report["failed"] += 1
+                        if isinstance(error, KeyboardInterrupt):
+                            raise
+                        raise ParseError(f"{row['key']}: {reason}") from error
+                    row.update(status="done", seconds_per_page=result["seconds_per_page"])
+                    report["done"] += 1
+                    report["current_paper"] = None
+                    _checkpoint(folder, report, began, status="running")
+        except (ParseError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            report["error"] = str(error) or "Interrupted"
+            report["current_paper"] = None
+            _checkpoint(folder, report, began, status="failed")
+            _update_state(folder, report)
+            raise
+        _checkpoint(folder, report, began, status="done")
+        _update_state(folder, report)
+        return report

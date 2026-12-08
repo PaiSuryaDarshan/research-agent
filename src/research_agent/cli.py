@@ -1,4 +1,5 @@
 import argparse
+import subprocess
 import sys
 from collections.abc import Sequence
 from os.path import relpath
@@ -11,6 +12,7 @@ from .agents.research.discovery import discover, save_run
 from .agents.research.fetching import fetch_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
+from .agents.research.parsing import ParseError, parse_run
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
@@ -114,6 +116,35 @@ def _fetch(args: argparse.Namespace) -> int:
               f"as <key>.pdf, then rerun: {retry}")
     if report["drop"]:
         print(f"Drop-folder results: {args.folder / 'fetch.json'}")
+    return 0
+
+
+def _parse(args: argparse.Namespace) -> int:
+    flags = " --force" if args.force else ""
+    if args.dry_run:
+        flags += " --dry-run"
+    if args.limit is not None:
+        flags += f" --limit {max(1, args.limit)}"
+    retry = _folder_command("parse", args.folder, flags=flags)
+    if not (args.folder / "fetch.json").is_file():
+        return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
+    try:
+        report = parse_run(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run)
+    except KeyboardInterrupt:
+        return _error("Parsing interrupted.", retry, code=130)
+    except (ParseError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return _error(error, retry)
+    if args.dry_run:
+        print(f"Would parse {report['selected']} PDF(s).")
+        for row in report["papers"]:
+            if row["status"] == "pending":
+                pages = f" ({row['pages']} pages)" if row.get("pages") else ""
+                print(f"  {row['key']}{pages}")
+    else:
+        print(f"Parsed {report['done']}/{report['selected']} PDF(s). Report: {args.folder / 'parse.json'}")
+    print(f"Already parsed {report['skipped_already_parsed']} | Missing PDF {report['missing_pdf']}")
+    if report["missing_pdf"]:
+        print(f"Next: {_folder_command('fetch', args.folder)}")
     return 0
 
 
@@ -604,6 +635,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     fetching.add_argument("folder", type=Path)
     fetching.add_argument("--limit", type=int, default=40, metavar="N",
                           help="Maximum kept papers to fetch (default: %(default)s).")
+    parsing = commands.add_parser("parse", help="Parse fetched PDFs with the copied MinerU CUDA runner.")
+    parsing.add_argument("folder", type=Path)
+    parsing.add_argument("--limit", type=int, metavar="N", help="Maximum PDFs to parse.")
+    parsing.add_argument("--force", action="store_true", help="Replace complete MinerU output.")
+    parsing.add_argument("--dry-run", action="store_true", help="List selected PDFs without starting MinerU.")
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -654,6 +690,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _screen(args)
     if args.command == "fetch":
         return _fetch(args)
+    if args.command == "parse":
+        return _parse(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":

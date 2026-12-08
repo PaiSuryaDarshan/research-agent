@@ -66,7 +66,7 @@ def _library_lock(library: Path) -> Iterator[None]:
 
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise ValueError("The PDF library is busy. Retry when the other fetch finishes.") from error
+            raise ValueError("The PDF library is busy. Retry when the other library command finishes.") from error
         yield
 
 

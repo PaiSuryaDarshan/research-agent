@@ -38,6 +38,19 @@ filenames. Save PDFs you obtain separately in `data/library/_drop/` with
 those filenames, then rerun the same command. See `fetch.json` for download
 and drop-folder results.
 
+## Parsing full texts (MinerU)
+
+Build the copied setup as described in [the MinerU reproduction report](mineru_setup/REPRODUCTION.md),
+then unload LM Studio models and stop other GPU inference tools. Run
+`research-agent parse <run-folder> --dry-run` to see which library PDFs would
+be parsed, or `research-agent parse <run-folder> --limit 5` to parse up to five.
+Run long batches in a terminal outside the 10-minute BAP job.
+
+Each successful parse stores `markdown.md`, `middle_json.json`,
+`structured_content.json`, and provenance in
+`data/library/<key>/mineru/`. The run's `parse.json` tracks progress.
+Rerunning reuses complete output across runs unless you pass `--force`.
+
 ## Running tests
 
 ```powershell
