@@ -7,7 +7,7 @@ A science research agent designed to turn a topic into a rigorous review with tr
 - **Writer** drafts the review and makes targeted revisions.
 - **Editor** verifies citations and quotations and reviews the draft against acceptance criteria.
 
-The minimum version is **topic in, evidence ledger out**. The current CLI is a stub.
+The CLI currently takes a topic through scope approval, discovery, screening, full-text fetch, and PDF parsing.
 
 ## Install and run
 
@@ -21,6 +21,18 @@ py -m venv .venv
 ```
 
 The available setups are `premium`, `optimized`, `budget`, and `local`. The default is `local`.
+
+`run` pauses at the desktop pop-up for scope approval and reuses completed steps on
+`research-agent run --resume <run-folder>`. After screening, it fetches up to
+40 kept papers and parses the PDFs available in the library. Missing PDFs
+are listed in `fetch_missing.csv` and don't block completion.
+
+Parsing can take several resume calls. Hermes uses a tracked background call
+with a 1,500-second budget and passes `--command-timeout 1500` to the CLI.
+The pipeline reserves five minutes plus 625 seconds for the last paper and
+restoration, accounting for work already done in the invocation. Without an
+explicit budget, it reads the Hermes terminal timeout or uses a recorded
+20-minute parse budget when the timeout is unavailable.
 
 ## Fetching full texts
 
@@ -44,6 +56,8 @@ Build the copied setup as described in [the MinerU reproduction report](mineru_s
 and stop other GPU inference tools. Run
 `research-agent parse <run-folder> --dry-run` to see which library PDFs would
 be parsed, or `research-agent parse <run-folder> --limit 5` to parse up to five.
+Pass `--max-minutes M` to stop starting new papers after M minutes, finish the
+current paper, and restore LM Studio before returning.
 Run long batches in a terminal outside the 10-minute BAP job.
 
 Parse saves the loaded LM Studio model settings, unloads the models, and

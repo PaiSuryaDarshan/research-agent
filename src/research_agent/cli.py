@@ -1,4 +1,5 @@
 import argparse
+import math
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -24,7 +25,8 @@ from .benchmark_tools.screening import (
 )
 from .llm.lmstudio import LMStudioError, local_client
 from .llm.lmstudio_lifecycle import ModelLifecycleError, RestoreError
-from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed
+from .hermes_timeout import HERMES_SKILL_TIMEOUT
+from .pipeline import Pipeline, PipelineError, ScopeError, StepFailed, _read_json
 
 
 def _error(message: str | Exception, command: str, *, code: int = 2) -> int:
@@ -128,12 +130,17 @@ def _parse(args: argparse.Namespace) -> int:
         flags += " --no-lmstudio"
     if args.limit is not None:
         flags += f" --limit {max(1, args.limit)}"
+    if args.max_minutes is not None:
+        if not math.isfinite(args.max_minutes) or args.max_minutes <= 0:
+            return _error("--max-minutes must be a finite positive number.",
+                          _folder_command("parse", args.folder, flags=flags))
+        flags += f" --max-minutes {args.max_minutes:g}"
     retry = _folder_command("parse", args.folder, flags=flags)
     if not (args.folder / "fetch.json").is_file():
         return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
     try:
         report = parse_run(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run,
-                           no_lmstudio=args.no_lmstudio)
+                           no_lmstudio=args.no_lmstudio, max_minutes=args.max_minutes)
     except KeyboardInterrupt:
         return _error("Parsing interrupted.", retry, code=130)
     except RestoreError as error:
@@ -148,6 +155,8 @@ def _parse(args: argparse.Namespace) -> int:
                 print(f"  {row['key']}{pages}")
     else:
         print(f"Parsed {report['done']}/{report['selected']} PDF(s). Report: {args.folder / 'parse.json'}")
+        if report["left"]:
+            print(f"{report['left']} papers left; rerun: {retry}")
     print(f"Already parsed {report['skipped_already_parsed']} | Missing PDF {report['missing_pdf']}")
     if report["missing_pdf"]:
         print(f"Next: {_folder_command('fetch', args.folder)}")
@@ -328,6 +337,31 @@ def _latest_run() -> Path:
     raise PipelineError("No saved pipeline runs found under data/runs.")
 
 
+def _full_text_progress(folder: Path) -> tuple[list[str], int | None]:
+    lines = []
+    left = None
+    if (fetch_path := folder / "fetch.json").is_file():
+        fetch = _read_json(fetch_path)
+        missing = sum(fetch["missing"].values())
+        left = fetch["selected"] - missing
+        lines.append(f"Fetch: selected {fetch['selected']} | downloaded {fetch['downloaded']} "
+                     f"| already in library {fetch['already_in_library']} | missing {missing}")
+        if missing:
+            reasons = ", ".join(f"{reason}={count}" for reason, count in fetch["missing"].items())
+            lines.append(f"Missing PDFs by reason: {reasons}")
+            lines.append(f"Missing list: {(folder / 'fetch_missing.csv').as_posix()}")
+            lines.append("Save PDFs in data/library/_drop/ as named in fetch_missing.csv, then rerun: "
+                         + _folder_command("fetch", folder))
+    if (parse_path := folder / "parse.json").is_file():
+        parsed = _read_json(parse_path)
+        left = parsed.get("left", parsed["selected"] - parsed["done"])
+        count = parsed["done"] + parsed["skipped_already_parsed"]
+        lines.append(f"Parse: {parsed['status']} | selected {parsed['selected']} | parsed {count} | left {left}")
+    elif left is not None:
+        lines.append(f"Parse: pending | parsed 0 | left {left}")
+    return lines, left
+
+
 def _status(args: argparse.Namespace) -> int:
     try:
         run = Pipeline(args.folder if args.folder is not None else _latest_run())
@@ -364,6 +398,8 @@ def _status(args: argparse.Namespace) -> int:
             kept = steps.get(step, {}).get("kept")
             if kept is not None:
                 lines.append(f"Kept after {label}: {kept}")
+        progress, _ = _full_text_progress(run.folder)
+        lines.extend(progress)
         lines.append(f"Run folder: {run.folder}")
     except (PipelineError, OSError, ValueError, KeyError, TypeError) as error:
         if isinstance(error, FileNotFoundError):
@@ -376,6 +412,8 @@ def _status(args: argparse.Namespace) -> int:
 
 def _run(args: argparse.Namespace) -> int:
     pipeline = None
+    if args.command_timeout is not None and args.command_timeout < 1:
+        return _error("--command-timeout must be at least 1 second.", "research-agent run --help")
     try:
         if args.resume is None:
             pipeline = Pipeline.create(
@@ -387,7 +425,7 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pipeline = Pipeline(args.resume)
-        status = pipeline.run()
+        status = pipeline.run(command_timeout=args.command_timeout)
         if status == "approval_declined":
             _print_scope(pipeline.read_scope())
             print(f"Run folder: {pipeline.folder}")
@@ -401,7 +439,21 @@ def _run(args: argparse.Namespace) -> int:
               f"{arxiv.get('only_kept', 0)} arXiv-only kept")
         print(f"Kept after screening: {screened['kept']}")
         print(f"Screening tokens: {screened['total_tokens']} | Minutes: {screened['minutes_taken']:.2f}")
+        progress, left = _full_text_progress(pipeline.folder)
+        for line in progress:
+            print(line)
         print(f"Run folder: {pipeline.folder}")
+        if status == "paused":
+            budget = pipeline.state["parse_budget"]
+            timeout = args.command_timeout
+            if budget["max_minutes"] == 0:
+                timeout = HERMES_SKILL_TIMEOUT
+                print("The terminal timeout is shorter than the safety reserve. "
+                      f"Use a tracked background call with timeout={timeout}.")
+            flags = f" --command-timeout {timeout}" if timeout is not None else ""
+            resume = _folder_command("run --resume", pipeline.folder, flags=flags)
+            label = "Full-text work paused" if left is None else f"{left} papers left"
+            print(f"{label}; rerun: {resume}")
     except Exception as error:
         if pipeline is None:
             if args.resume is not None:
@@ -410,7 +462,11 @@ def _run(args: argparse.Namespace) -> int:
             return _error(f"Could not create the run: {error}", "research-agent run --help")
         if isinstance(error, ScopeError):
             return _error(error, _folder_command("scope", pipeline.folder, flags=" --help"))
-        return _error(error, _folder_command("run --resume", pipeline.folder))
+        cause = error.cause if isinstance(error, StepFailed) else error
+        if isinstance(cause, RestoreError):
+            return _restore_error(cause, pipeline.folder)
+        flags = f" --command-timeout {args.command_timeout}" if args.command_timeout is not None else ""
+        return _error(error, _folder_command("run --resume", pipeline.folder, flags=flags))
     return 0
 
 
@@ -608,7 +664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Create a science review with traceable citations.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="Generate a scope, discover papers, and screen them.")
+    run = commands.add_parser("run", help="Approve a scope, discover, screen, fetch, and parse papers.")
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("topic", nargs="?", help="Topic for a new run.")
     source.add_argument("--resume", type=Path, metavar="FOLDER", help="Continue a saved run with its original options.")
@@ -622,6 +678,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--max-candidates", type=int, metavar="N", help=f"Ranked candidates to keep (default: {DEFAULT_MAX_CANDIDATES}).")
     run.add_argument("--criteria", help="Additional inclusion criteria for screening.")
     run.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
+    run.add_argument("--command-timeout", type=int, metavar="SECONDS",
+                     help="Timeout allotted by the caller for this invocation (overrides the Hermes default).")
     scope = commands.add_parser(
         "scope", help="Show or edit a run awaiting approval.",
         description="Show or edit a run awaiting approval. Numbers refer to the scope before edits.",
@@ -664,6 +722,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parsing = commands.add_parser("parse", help="Parse fetched PDFs with the copied MinerU CUDA runner.")
     parsing.add_argument("folder", type=Path)
     parsing.add_argument("--limit", type=int, metavar="N", help="Maximum PDFs to parse.")
+    parsing.add_argument("--max-minutes", type=float, metavar="M",
+                         help="Stop starting papers after M minutes, then restore LM Studio.")
     parsing.add_argument("--force", action="store_true", help="Replace complete MinerU output.")
     parsing.add_argument("--dry-run", action="store_true", help="List selected PDFs without starting MinerU.")
     parsing.add_argument("--no-lmstudio", action="store_true", help="Refuse GPU conflicts without unloading LM Studio.")

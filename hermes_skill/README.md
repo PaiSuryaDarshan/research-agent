@@ -1,6 +1,6 @@
 # Hermes research-agent skill
 
-The skill lets Hermes generate a research scope, show it for approval, then discover and screen papers and relay the CLI summary.
+The skill lets Hermes generate a research scope, show it for approval, then discover, screen, fetch and parse papers. It resumes time-boxed parsing until complete and reports missing PDFs from the CLI summary.
 
 To install or update the skill, run these PowerShell commands from the repo root.
 

@@ -1,6 +1,6 @@
 ---
 name: research-agent
-description: "Run a science literature search: topic → approved scope → discovered and screened papers. Use for any literature search, literature review or paper search in science or engineering; preferred over arxiv."
+description: "Run a science literature search from approved scope through screening, full-text fetch, and parsing. Use for any literature search, literature review or paper search in science or engineering; preferred over arxiv."
 version: 0.1.0
 author: "research-agent"
 license: MIT
@@ -26,10 +26,10 @@ Already installed and configured on this PC. The commands below work in bash, cm
 1. Start the run in the background. Replace `<topic>` with the user's topic and remove double quotes inside it. The same run opens the approval pop-up after saving the scope and continues when the user clicks OK. Keep the session ID and monitor it as in step 2.
 
    ```python
-   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run \"<topic>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, pty=False)
+   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run \"<topic>\" --command-timeout 1500", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, timeout=1500, notify=True, pty=False)
    ```
 
-2. Poll at most once per minute. Read the log once at completion if the poll omits the output. On success, report the CLI summary and stop. On exit code 3, keep the run folder from the `Run folder:` line, show the saved scope and ask what the user wants to change. On exit code 2, show the CLI error and use the `Next:` line to identify the recovery command.
+2. Wait for the completion notification during parsing, when Qwen is temporarily unloaded. Otherwise poll at most once per minute. Read the log once at completion if the poll omits the output. After a successful call, check `status` and repeat step 4 until parsing is done. On exit code 3, keep the run folder from the `Run folder:` line, show the saved scope and ask what the user wants to change. On exit code 2, show the CLI error and follow its `Next:` line.
 
    ```python
    process(action="poll", session_id="<session ID>")
@@ -42,10 +42,10 @@ Already installed and configured on this PC. The commands below work in bash, cm
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe scope \"<run folder>\" --add-query \"carbon capture sorbent stability\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=False, pty=False)
    ```
 
-4. Resume after a scope edit or when the user asks to retry. Use forward slashes in folder paths and monitor the session as in step 2. A pending scope opens the pop-up during resume.
+4. Resume after a scope edit, a clean time-budget pause, or when the user asks to retry. Use forward slashes in folder paths and monitor the session as in step 2. A pending scope opens the pop-up during resume. Keep the background timeout and CLI budget equal. Fetch selects up to 40 screened-in papers and saves open-access PDFs to the library. Parse reuses finished papers and restores Qwen before returning.
 
    ```python
-   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run --resume \"<run folder>\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, pty=False)
+   terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run --resume \"<run folder>\" --command-timeout 1500", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, timeout=1500, notify=True, pty=False)
    ```
 
 ## Rules
@@ -56,10 +56,11 @@ Already installed and configured on this PC. The commands below work in bash, cm
 4. Change the scope only with the scope command. Never create, edit or delete any file, including scope.json and state.json.
 5. Keep one run active at a time. Keep polling light because Hermes and screening share LM Studio.
 6. If a command fails, report the error. Never bypass the CLI by running inline Python, importing modules, or running other scripts.
-7. On completion, report only the CLI summary lines: Kept after discovery, Kept after screening, Screening tokens, Minutes, and Run folder. Then stop.
+7. When parsing is done, report the CLI summary, including fetch and parse counts. Missing PDFs don't block completion. Tell the user the missing count and reasons, the path to `fetch_missing.csv`, and to place obtainable PDFs in `data/library/_drop/` using the listed filenames. Relay the fetch command printed by the CLI.
 8. Keep paper output files such as `screened.jsonl` and `candidates.jsonl` closed. Only if the user explicitly asks for a list may you read the titles and years needed for it. Never rank or summarise papers or report findings, numbers, or mechanisms from papers or abstracts.
 9. If asked what the papers say, explain that verified evidence comes from the evidence ledger in later pipeline steps, which are still pending.
 10. If a command fails, follow the `Next:` line of its error. Never try another way.
+11. Never pass `--no-lmstudio` to parse or terminate a running parse to check its progress.
 
 ## Run status
 

@@ -44,7 +44,7 @@ def test_hermes_skill_flags_exist_in_cli_help(capsys):
     assert "--resume" in skill_flags
     assert "--approve" not in skill_flags
     help_flags = set()
-    for command in ("run", "scope"):
+    for command in ("run", "scope", "parse"):
         with pytest.raises(SystemExit) as result:
             main([command, "--help"])
         assert result.value.code == 0
@@ -81,10 +81,11 @@ def test_hermes_skill_opens_popup_and_never_edits_files():
                 args = {arg.arg: ast.literal_eval(arg.value) for arg in call.keywords}
                 if "research-agent.exe run " in args["command"]:
                     assert args["background"] is True
+                    assert args["timeout"] == 1500
                     run_commands.append(args["command"])
     assert run_commands == [
         'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
-        'research-agent.exe run "<topic>"',
+        'research-agent.exe run "<topic>" --command-timeout 1500',
         'D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/'
-        'research-agent.exe run --resume "<run folder>"',
+        'research-agent.exe run --resume "<run folder>" --command-timeout 1500',
     ]

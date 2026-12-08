@@ -343,7 +343,7 @@ def _missing_csv(folder: Path, selected: dict[str, Candidate], rows: list[dict])
 
 
 def fetch_run(folder: Path, limit: int, *, library: Path = LIBRARY,
-              transport: httpx.BaseTransport | None = None) -> dict:
+              transport: httpx.BaseTransport | None = None, record_state: bool = True) -> dict:
     if limit < 1:
         raise ValueError("--limit must be at least 1.")
     start, started_at = monotonic(), _now()
@@ -366,27 +366,28 @@ def fetch_run(folder: Path, limit: int, *, library: Path = LIBRARY,
         counts = Counter(row["status"] for row in rows)
         missing = Counter(row["reason"] for row in rows if row["status"] == "missing")
         report = {
-            "selected": len(selected), "already_in_library": counts["already in library"],
+            "selected": len(selected), "selection_limit": limit, "already_in_library": counts["already in library"],
             "downloaded": counts["downloaded"], "from_drop": counts["from drop"],
             "missing": dict(missing), "papers": rows, "drop": drop_records, "lookup_error": lookup_error,
             "started_at": started_at, "finished_at": _now(), "seconds": monotonic() - start,
         }
         _missing_csv(folder, selected, rows)
         _write_json(folder / "fetch.json", report)
-        if state is not None:
+        if record_state and state is not None:
             step = state["steps"].setdefault("fetch", {})
             step.update(
                 status="done", error=None, attempts=step.get("attempts", 0) + 1,
                 total_attempts=step.get("total_attempts", step.get("attempts", 0)) + 1,
                 started_at=report["started_at"], finished_at=report["finished_at"],
                 seconds=step.get("seconds", 0.0) + report["seconds"],
+                selection_limit=limit,
                 paths={"fetch": "fetch.json", "missing": "fetch_missing.csv"},
             )
             if "step_order" in state and "fetch" not in state["step_order"]:
                 state["step_order"].append("fetch")
             state["updated_at"] = report["finished_at"]
             _write_json(state_path, state)
-        elif (metadata_path := folder / "run.json").is_file():
+        elif record_state and (metadata_path := folder / "run.json").is_file():
             metadata = _read_json(metadata_path)
             metadata["fetch"] = {name: report[name] for name in ("started_at", "finished_at", "seconds")}
             _write_json(metadata_path, metadata)

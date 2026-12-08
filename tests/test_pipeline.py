@@ -7,6 +7,7 @@ from unittest.mock import ANY, Mock
 import pytest
 
 from research_agent import pipeline
+from research_agent.agents.research import fetching, parsing
 from research_agent.agents.research.models import DiscoveryStats
 from research_agent.cli import main
 from research_agent.llm.lmstudio import LMStudioError
@@ -15,6 +16,8 @@ from research_agent.llm.lmstudio import LMStudioError
 @pytest.fixture
 def stages(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.delenv("TERMINAL_TIMEOUT", raising=False)
     plan = {
         "anchor": "carbon capture",
         "questions": ["Which materials work?"],
@@ -30,6 +33,21 @@ def stages(tmp_path, monkeypatch):
         folder.mkdir()
         return folder
 
+    def fetch_run(folder, limit, *, record_state):
+        assert read_state(folder)["steps"]["screen"]["status"] == "done"
+        assert limit == 40 and not record_state
+        report = {"selected": 5, "downloaded": 2, "already_in_library": 0,
+                  "missing": {"no OA URL": 3}}
+        (folder / "fetch.json").write_text(json.dumps(report), encoding="utf-8")
+        return report
+
+    def parse_run(folder, *, max_minutes, record_state):
+        assert read_state(folder)["steps"]["fetch"]["status"] == "done"
+        assert not record_state and max_minutes > 0
+        report = {"selected": 2, "done": 2, "skipped_already_parsed": 0, "left": 0, "status": "done"}
+        (folder / "parse.json").write_text(json.dumps(report), encoding="utf-8")
+        return report
+
     actions = SimpleNamespace(
         generate=Mock(return_value=plan),
         confirm_scope=Mock(return_value=True),
@@ -41,6 +59,10 @@ def stages(tmp_path, monkeypatch):
     )
     for name, mock in vars(actions).items():
         monkeypatch.setattr(pipeline, name, mock)
+    actions.fetch_run = Mock(side_effect=fetch_run)
+    actions.parse_run = Mock(side_effect=parse_run)
+    monkeypatch.setattr(fetching, "fetch_run", actions.fetch_run)
+    monkeypatch.setattr(parsing, "parse_run", actions.parse_run)
     monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext(SimpleNamespace(
         model="fake-qwen", calls=2, total_tokens_in=30, total_tokens_out=12,
     )))
@@ -61,7 +83,7 @@ def test_new_run_opens_popup_once_after_saving_scope(stages):
         folder = run_folder()
         state = read_state(folder)
         assert state["status"] == "awaiting_approval"
-        assert state["step_order"] == ["queries", "approve_scope", "discover", "screen"]
+        assert state["step_order"] == ["queries", "approve_scope", "discover", "screen", "fetch", "parse"]
         assert state["steps"]["queries"]["status"] == "done"
         saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
         assert saved["query_details"][0]["phrases"] == ["capture sorbents"]
@@ -127,7 +149,7 @@ def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
     assert main(["status", str(folder)]) == 0
     output = capsys.readouterr().out
     assert "seconds: 1.00 | model: fake-qwen | tokens_in: 30 | tokens_out: 12 | calls: 2" in output
-    assert "Totals: 5.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
+    assert "Totals: 7.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
 
 
 def test_run_default_cap_and_screening_progress(stages, capsys):
@@ -163,6 +185,68 @@ def test_resume_skips_done_steps(stages):
     assert main(["run", "--resume", str(folder)]) == 0
     for stage in vars(stages).values():
         stage.assert_called_once()
+
+
+def test_parse_pause_and_resume_preserve_fetch_and_report_missing(stages, capsys):
+    finish = stages.parse_run.side_effect
+
+    def pause(folder, *, max_minutes, record_state):
+        assert max_minutes == 20 and not record_state
+        report = {"selected": 2, "done": 1, "skipped_already_parsed": 0, "left": 1, "status": "paused"}
+        (folder / "parse.json").write_text(json.dumps(report), encoding="utf-8")
+        stages.parse_run.side_effect = finish
+        return report
+
+    stages.parse_run.side_effect = pause
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    state = read_state(folder)
+    assert state["status"] == state["steps"]["parse"]["status"] == "paused"
+    assert json.loads((folder / "run.json").read_text())["parse_budget"] == {
+        "source": "fallback (Hermes timeout unavailable)", "command_timeout_seconds": None,
+        "reserve_seconds": 925, "max_minutes": 20, "available_minutes": 20,
+    }
+    output = capsys.readouterr().out
+    assert "Missing PDFs by reason: no OA URL=3" in output
+    assert "data/library/_drop/" in output
+    assert f'1 papers left; rerun: research-agent run --resume "{folder.as_posix()}"' in output
+    assert main(["status", str(folder)]) == 0
+    output = capsys.readouterr().out
+    assert "Fetch: selected 5 | downloaded 2 | already in library 0 | missing 3" in output
+    assert "Parse: paused | selected 2 | parsed 1 | left 1" in output
+    assert main(["run", "--resume", str(folder)]) == 0
+    state = read_state(folder)
+    assert state["status"] == "done"
+    assert state["steps"]["parse"]["total_attempts"] == 2
+    stages.fetch_run.assert_called_once()
+    stages.screen_run.assert_called_once()
+
+
+def test_short_hermes_timeout_pauses_before_full_text(stages, monkeypatch, capsys):
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    assert read_state(folder)["parse_budget"]["max_minutes"] == 0
+    stages.fetch_run.assert_not_called()
+    stages.parse_run.assert_not_called()
+    assert "--command-timeout 1500" in capsys.readouterr().out
+    assert main(["run", "--resume", str(folder), "--command-timeout", "1500"]) == 0
+    assert 9 < stages.parse_run.call_args.kwargs["max_minutes"] <= (1500 - 925) / 60
+    assert read_state(folder)["status"] == "done"
+
+
+def test_hermes_terminal_timeout_config_and_fallback(stages, tmp_path, monkeypatch):
+    profile = tmp_path / "hermes"
+    profile.mkdir()
+    assert pipeline.parse_budget()["max_minutes"] == 20
+    (profile / ".env").write_text("TERMINAL_TIMEOUT=1200\n")
+    (profile / "config.yaml").write_text("terminal:\n  timeout: 1800 # seconds\nother:\n  timeout: 3\n")
+    budget = pipeline.parse_budget()
+    assert budget["source"] == "Hermes config.yaml terminal.timeout"
+    assert budget["command_timeout_seconds"] == 1800
+    assert budget["max_minutes"] == (1800 - 925) / 60
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "1500")
+    assert pipeline.parse_budget()["max_minutes"] == (1500 - 925) / 60
 
 
 def test_resume_after_interrupted_screen_reuses_discovery(stages):

@@ -365,3 +365,27 @@ def test_lms_snapshot_supplements_gpu_and_refuses_missing_ratio(monkeypatch):
     extra["loadConfig"] = {}
     with pytest.raises(lmstudio_lifecycle.ModelLifecycleError, match="exact GPU offload ratio"):
         lmstudio_lifecycle._snapshot("lms")
+
+
+def test_timebox_finishes_current_paper_restores_models_and_resumes(tmp_path, monkeypatch):
+    folder, library, entries = fixtures(tmp_path, 2)
+    events, path = fake_lms(monkeypatch, folder)
+    clock = [0.0]
+    calls = []
+    monkeypatch.setattr(parsing, "monotonic", lambda: clock[0])
+
+    def runner(setup, pdf, out):
+        assert path.is_file()
+        calls.append(pdf.parent.name)
+        clock[0] += 61
+        return fake_runner(out)
+
+    monkeypatch.setattr(parsing, "invoke", runner)
+    report = parsing.parse_run(folder, library=library, max_minutes=1)
+    assert (report["status"], report["done"], report["left"]) == ("paused", 1, 1)
+    assert calls == [entries[0].name]
+    assert events[-1][1] == "load" and not path.exists()
+    report = parsing.parse_run(folder, library=library, max_minutes=1)
+    assert (report["status"], report["done"], report["left"]) == ("done", 1, 0)
+    assert calls == [entry.name for entry in entries]
+    assert events[-1][1] == "load" and not path.exists()

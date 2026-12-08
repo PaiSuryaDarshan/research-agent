@@ -18,10 +18,12 @@ from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexError
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
+from .hermes_timeout import PARSE_RESERVE_SECONDS, parse_budget
 from .llm.lmstudio import LMStudioClient, LMStudioError, local_client
 
 RETRYABLE = (LMStudioError, OpenAlexError, httpx.HTTPError)
 MAX_ATTEMPTS = 2
+FULL_TEXT_LIMIT = 40  # Provisional D-054 cutoff.
 
 
 class PipelineError(Exception):
@@ -232,12 +234,37 @@ def _screen(folder: Path, state: dict) -> dict:
     }
 
 
+def _fetch(folder: Path, state: dict) -> dict:
+    from .agents.research.fetching import fetch_run
+
+    report = fetch_run(folder, FULL_TEXT_LIMIT, record_state=False)
+    return {**{field: report[field] for field in ("selected", "downloaded", "already_in_library", "missing")},
+            "selection_limit": FULL_TEXT_LIMIT, "paths": {"fetch": "fetch.json", "missing": "fetch_missing.csv"}}
+
+
+def _parse(folder: Path, state: dict) -> dict:
+    from .agents.research.parsing import parse_run
+
+    report = parse_run(folder, max_minutes=state["parse_budget"]["available_minutes"], record_state=False)
+    return {"selected": report["selected"], "parsed": report["done"] + report["skipped_already_parsed"],
+            "left": report["left"], "paths": {"parse": "parse.json"}}
+
+
 STEPS = [
     ("queries", _queries),
     ("approve_scope", _approve_scope),
     ("discover", _discover),
     ("screen", _screen),
+    ("fetch", _fetch),
+    ("parse", _parse),
 ]
+
+
+def _new_step() -> dict:
+    return {
+        "status": "pending", "attempts": 0, "total_attempts": 0, "error": None,
+        "started_at": None, "finished_at": None, "seconds": 0.0, "paths": {},
+    }
 
 
 class Pipeline:
@@ -269,13 +296,7 @@ class Pipeline:
                 "max_per_query": max_per_query, "max_candidates": max_candidates, "criteria": criteria,
                 "no_arxiv": no_arxiv,
             },
-            "steps": {
-                name: {
-                    "status": "pending", "attempts": 0, "total_attempts": 0, "error": None,
-                    "started_at": None, "finished_at": None, "seconds": 0.0, "paths": {},
-                }
-                for name, _ in STEPS
-            },
+            "steps": {name: _new_step() for name, _ in STEPS},
         })
         return cls(folder)
 
@@ -358,8 +379,46 @@ class Pipeline:
         self.state["updated_at"] = _now()
         _write_json(self.folder / "state.json", self.state)
 
-    def run(self) -> str:
+    def _record_parse_budget(self, budget: dict, began: float) -> float:
+        timeout = budget["command_timeout_seconds"]
+        minutes = budget["max_minutes"]
+        if timeout is not None:
+            minutes = max(0.0, (timeout - PARSE_RESERVE_SECONDS - (monotonic() - began)) / 60)
+        saved = budget | {"available_minutes": minutes}
+        self.state["parse_budget"] = saved
+        path = self.folder / "run.json"
+        metadata = _read_json(path) if path.is_file() else {}
+        _write_json(path, metadata | {"parse_budget": saved})
+        return minutes
+
+    def run(self, *, command_timeout: int | None = None) -> str:
+        began = monotonic()
         steps = self.state["steps"]
+        for name, _ in STEPS:
+            steps.setdefault(name, _new_step())
+        order = self.state.setdefault("step_order", [])
+        for name, _ in STEPS:
+            if name not in order:
+                order.append(name)
+        # A smaller standalone fetch does not satisfy the pipeline's selection.
+        if steps["fetch"]["status"] == "done":
+            fetch_limit = steps["fetch"].get("selection_limit")
+            if fetch_limit is None and (path := self.folder / "fetch.json").is_file():
+                report = _read_json(path)
+                fetch_limit = report.get("selection_limit")
+                if fetch_limit is None and report["selected"] < min(FULL_TEXT_LIMIT, steps["screen"].get("kept", 0)):
+                    fetch_limit = report["selected"]
+            if fetch_limit is not None and fetch_limit < FULL_TEXT_LIMIT:
+                steps["fetch"].update(status="pending", attempts=0)
+                steps["parse"].update(status="pending", attempts=0)
+        from .llm.lmstudio_lifecycle import RESTORE_FILE
+
+        if (self.folder / RESTORE_FILE).is_file():
+            from .agents.research.parsing import restore_run_models
+
+            restore_run_models(self.folder)
+        if self.state["status"] == "done" and all(steps[name]["status"] == "done" for name, _ in STEPS):
+            return "done"
         # A failed query generation may have no scope yet. It must be able to retry.
         scope = None
         if steps["queries"]["status"] == "done" or (self.folder / "scope.json").exists():
@@ -374,12 +433,21 @@ class Pipeline:
                 steps["approve_scope"].update(status="pending", attempts=0)
                 self.state.pop("approval", None)
                 self.state.pop("approved_scope_digest", None)
+        budget = None
         for name, action in STEPS:
             step = steps[name]
             if step["status"] == "done":
                 continue
-            if step["status"] == "failed":
+            if step["status"] in {"failed", "paused"}:
                 step.update(status="pending", attempts=0, error=None)
+            if name in {"fetch", "parse"}:
+                if budget is None:
+                    budget = parse_budget(command_timeout)
+                remaining = self._record_parse_budget(budget, began)
+                if name == "fetch" and remaining <= 0:
+                    self.state["status"] = "paused"
+                    self._save()
+                    return "paused"
             if name == "approve_scope":
                 self.state["status"] = "awaiting_approval"
                 self._save()
@@ -422,8 +490,13 @@ class Pipeline:
                     self.state["status"] = step["status"] = "failed"
                     self._save()
                     raise StepFailed(name, error) from error
-                step.update(result, status="done", error=None)
+                paused = name == "parse" and result["left"] > 0
+                step.update(result, status="paused" if paused else "done", error=None)
+                if paused:
+                    self.state["status"] = "paused"
                 self._save()
+                if paused:
+                    return "paused"
                 break
 
         self.state["status"] = "done"

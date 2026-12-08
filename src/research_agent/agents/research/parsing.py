@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 import shutil
 import stat
@@ -194,7 +195,13 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
     if not (folder / "fetch.json").is_file():
         raise FileNotFoundError("No fetch.json was found for this run.")
     keys = dict.fromkeys(row["key"] for row in _read_json(folder / "fetch.json")["papers"])
-    report = {"selected": 0, "done": 0, "skipped_already_parsed": 0, "missing_pdf": 0,
+    forced = set()
+    if force and (previous_report := folder / "parse.json").is_file():
+        last = _read_json(previous_report)
+        if last.get("force") and last.get("status") in {"paused", "failed", "running"}:
+            forced.update(last.get("force_completed", []))
+    report = {"selected": 0, "done": 0, "skipped_already_parsed": 0, "missing_pdf": 0, "unselected": 0,
+              "force": force, "force_completed": [],
               "failed": 0, "current_paper": None, "papers": []}
     for key in keys:
         if not re.fullmatch(r"(?:10\.[0-9]+%2F|arxiv-|openalex-)[a-zA-Z0-9._%~-]+", key) or key.endswith("."):
@@ -210,14 +217,17 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
         if not _has_pdf(entry):
             status = "missing PDF"
             report["missing_pdf"] += 1
-        elif not force:
+        elif not force or key in forced:
             meta = _validated_meta(entry)
             existing = previous if not current.exists() and previous.exists() else current
             if _complete(existing, meta.get("sha256")):
                 status = "already parsed"
                 report["skipped_already_parsed"] += 1
+                if force:
+                    report["force_completed"].append(key)
         if status == "pending":
             if limit is not None and report["selected"] >= limit:
+                report["unselected"] += 1
                 continue
             report["selected"] += 1
         row = {"key": key, "status": status}
@@ -229,12 +239,14 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
             except (OSError, ValueError):
                 pass
         report["papers"].append(row)
+    report["left"] = report["selected"] + report["unselected"]
     return report
 
 
 def _checkpoint(folder: Path, report: dict, started: float, *, status: str) -> None:
     report.update(status=status, finished_at=None if status == "running" else _now(),
-                  seconds=monotonic() - started)
+                  seconds=monotonic() - started,
+                  left=report["selected"] + report["unselected"] - report["done"])
     _write_json(folder / "parse.json", report)
 
 
@@ -261,40 +273,49 @@ def _update_state(folder: Path, report: dict) -> None:
 
 def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mineru_setup"),
               limit: int | None = None, force: bool = False, dry_run: bool = False,
-              no_lmstudio: bool = False) -> dict:
+              no_lmstudio: bool = False, max_minutes: float | None = None,
+              record_state: bool = True) -> dict:
     if limit is not None and limit < 1:
         raise ParseError("--limit must be at least 1.")
+    if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes < 0):
+        raise ParseError("--max-minutes must be a finite non-negative number.")
     if dry_run:
         return _selection(folder, library, limit, force, recover=False)
     began, started_at = monotonic(), _now()
+    deadline = None if max_minutes is None else began + max_minutes * 60
     library, setup = library.resolve(), setup.resolve()
     library.mkdir(parents=True, exist_ok=True)
     with _library_lock(library):
         report = _selection(folder, library, limit, force, recover=True)
-        report["started_at"] = started_at
+        report.update(started_at=started_at, max_minutes=max_minutes)
         _checkpoint(folder, report, began, status="running")
         try:
-            if report["selected"]:
+            if report["selected"] and (deadline is None or monotonic() < deadline):
                 with mineru_gpu(folder, manage=not no_lmstudio, check=_gpu_guard, measure=_gpu_state):
-                    _parse_selected(folder, library, setup, report, began)
+                    _parse_selected(folder, library, setup, report, began, deadline)
         except (ParseError, ModelLifecycleError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             report["error"] = str(error) or "Interrupted"
             report["current_paper"] = None
             _checkpoint(folder, report, began, status="failed")
-            _update_state(folder, report)
+            if record_state:
+                _update_state(folder, report)
             raise
-        _checkpoint(folder, report, began, status="done")
-        _update_state(folder, report)
+        _checkpoint(folder, report, began, status="paused" if report["left"] else "done")
+        if record_state:
+            _update_state(folder, report)
         return report
 
 
-def _parse_selected(folder: Path, library: Path, setup: Path, report: dict, began: float) -> None:
+def _parse_selected(folder: Path, library: Path, setup: Path, report: dict,
+                    began: float, deadline: float | None) -> None:
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=setup, text=True, stderr=subprocess.DEVNULL,
     ).strip()
     for row in report["papers"]:
         if row["status"] != "pending":
             continue
+        if deadline is not None and monotonic() >= deadline:
+            break
         report["current_paper"] = row["key"]
         _checkpoint(folder, report, began, status="running")
         try:
@@ -308,5 +329,7 @@ def _parse_selected(folder: Path, library: Path, setup: Path, report: dict, bega
             raise ParseError(f"{row['key']}: {reason}") from error
         row.update(status="done", seconds_per_page=result["seconds_per_page"])
         report["done"] += 1
+        if report["force"]:
+            report["force_completed"].append(row["key"])
         report["current_paper"] = None
         _checkpoint(folder, report, began, status="running")
