@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 
+from ..agents.research.parse_runner import owned_output
 from ..pipeline import _now, _read_json, _write_json
 
 RESTORE_FILE = "lmstudio_restore.json"
@@ -36,16 +37,22 @@ class ModelLifecycleError(Exception):
     pass
 
 
+class ModelCommandTimeout(ModelLifecycleError):
+    pass
+
+
 class RestoreError(ModelLifecycleError):
     def __init__(self, message: str, commands: list[list[str]]) -> None:
         super().__init__(message)
         self.commands = commands
 
 
-def _command(args: list[str], *, timeout: float = 30) -> str:
+def _command(args: list[str], *, timeout: float = 60) -> str:
     try:
-        return subprocess.check_output(args, text=True, encoding="utf-8", errors="replace",
-                                       stderr=subprocess.STDOUT, timeout=timeout)
+        return owned_output(args, encoding="utf-8", errors="replace", stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        operation = " ".join(args[:2]) if args[0].lower().endswith(("lms", "lms.exe")) else "LM Studio SDK"
+        raise ModelCommandTimeout(f"{operation} timed out after {timeout:g} seconds. Its process tree was stopped.") from error
     except (OSError, subprocess.SubprocessError) as error:
         operation = " ".join(args[:2]) if args[0].lower().endswith(("lms", "lms.exe")) else "LM Studio SDK"
         detail = getattr(error, "output", None)
@@ -68,7 +75,7 @@ def _json_list(output: str) -> list[dict]:
     return rows
 
 
-def _ps(lms: str, *, timeout: float = 30) -> list[dict]:
+def _ps(lms: str, *, timeout: float = 60) -> list[dict]:
     return _json_list(_command([lms, "ps", "--json"], timeout=timeout))
 
 
@@ -191,7 +198,9 @@ def _engine_files(path: Path, models: list[dict]) -> list[Path | None]:
 def _restore(path: Path, models: list[dict], lms: str | None) -> None:
     files = _engine_files(path, models)
     commands = [load_command(model, engine_file=engine) for model, engine in zip(models, files)]
+    timeouts = []
     try:
+        errors = []
         for model, engine in zip(models, files):
             if engine is not None:
                 engine.write_text(model["engine_config"], encoding="utf-8", newline="")
@@ -201,15 +210,19 @@ def _restore(path: Path, models: list[dict], lms: str | None) -> None:
         for model, engine in zip(models, files):
             if model["identifier"] not in current:
                 try:
-                    _command(load_command(model, lms, engine), timeout=300)
-                except ModelLifecycleError:
+                    _command(load_command(model, lms, engine), timeout=180)
+                except ModelLifecycleError as error:
                     # Give every saved instance a chance, then verify the results.
-                    continue
+                    errors.append(str(error))
+                    if isinstance(error, ModelCommandTimeout):
+                        timeouts.append(str(error))
         saved_ids = {model["identifier"] for model in models}
         current = {model["identifier"]: model for model in _snapshot(lms, saved_ids)}
         mismatches = [model["identifier"] for model in models if model != current.get(model["identifier"])]
         if mismatches:
-            raise ModelLifecycleError("Could not verify restored settings for " + ", ".join(mismatches) + ".")
+            raise ModelLifecycleError(" ".join([
+                "Could not verify restored settings for " + ", ".join(mismatches) + ".", *errors
+            ]))
         for engine in files:
             if engine is not None:
                 engine.unlink()
@@ -218,6 +231,8 @@ def _restore(path: Path, models: list[dict], lms: str | None) -> None:
         detail = str(error) or "Restore interrupted."
         raise RestoreError(f"{detail} The restore file is still at {path}.", commands) from error
     print("LM Studio models restored and verified.", flush=True)
+    if timeouts:
+        raise ModelCommandTimeout(" ".join(timeouts) + " The restored models were verified.")
 
 
 def restore_models(folder: Path) -> None:
@@ -232,14 +247,13 @@ def restore_models(folder: Path) -> None:
 def mineru_gpu(
     folder: Path, *, manage: bool, check: Callable[..., None], measure: Callable[[], tuple[int, str]],
 ) -> Iterator[None]:
-    path = folder / RESTORE_FILE
-    if path.exists():
-        models = _read_json(path)["models"]
-        raise RestoreError("A previous LM Studio restore is still pending.", [])
     if not manage:
         check()
         yield
         return
+    path = folder / RESTORE_FILE
+    if path.exists():
+        raise RestoreError("A previous LM Studio restore is still pending.", [])
     lms = shutil.which("lms")
     if not lms:
         check(lms_missing=True)
@@ -260,7 +274,7 @@ def mineru_gpu(
             left = deadline - monotonic()
             if left <= 0:
                 raise ModelLifecycleError("LM Studio still reports loaded models after unloading.")
-            if not _ps(lms, timeout=min(30, left)):
+            if not _ps(lms, timeout=min(60, left)):
                 break
             sleep(min(1, left))
         check(lmstudio_empty=True, deadline=deadline,

@@ -13,7 +13,7 @@ from .agents.research.discovery import discover, save_run
 from .agents.research.fetching import fetch_run
 from .agents.research.models import DEFAULT_MAX_CANDIDATES, DEFAULT_SOURCES
 from .agents.research.openalex import OpenAlexClient, OpenAlexError, openalex_key
-from .agents.research.parsing import ParseError, backfill_provenance, parse_run, restore_run_models
+from .agents.research.parsing import GpuBusy, ParseError, backfill_provenance, parse_run, restore_run_models
 from .agents.research.queries import FALLBACK_WARNING, QueryPlan, arxiv_phrases, generate, normalize_query
 from .agents.research.screening import screen_run
 from .benchmark_tools.recall import cap_recall, measure_recall
@@ -126,8 +126,8 @@ def _parse(args: argparse.Namespace) -> int:
     flags = " --force" if args.force else ""
     if args.dry_run:
         flags += " --dry-run"
-    if args.no_lmstudio:
-        flags += " --no-lmstudio"
+    if args.manage_lmstudio:
+        flags += " --manage-lmstudio"
     if args.limit is not None:
         flags += f" --limit {max(1, args.limit)}"
     if args.max_minutes is not None:
@@ -140,11 +140,13 @@ def _parse(args: argparse.Namespace) -> int:
         return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
     try:
         report = parse_run(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run,
-                           no_lmstudio=args.no_lmstudio, max_minutes=args.max_minutes)
+                           manage_lmstudio=args.manage_lmstudio, max_minutes=args.max_minutes)
     except KeyboardInterrupt:
         return _error("Parsing interrupted.", retry, code=130)
     except RestoreError as error:
         return _restore_error(error, args.folder)
+    except GpuBusy as error:
+        return _gpu_busy_error(error, retry)
     except (ParseError, ModelLifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         return _error(error, retry)
     if args.dry_run:
@@ -161,6 +163,11 @@ def _parse(args: argparse.Namespace) -> int:
     if report["missing_pdf"]:
         print(f"Next: {_folder_command('fetch', args.folder)}")
     return 0
+
+
+def _gpu_busy_error(error: GpuBusy, retry: str) -> int:
+    print(f"{error} Unload your model in LM Studio, then run: {retry}", file=sys.stderr)
+    return error.exit_code
 
 
 def _restore_error(error: RestoreError, folder: Path) -> int:
@@ -444,7 +451,7 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pipeline = Pipeline(args.resume)
-        status = pipeline.run(command_timeout=args.command_timeout)
+        status = pipeline.run(command_timeout=args.command_timeout, manage_lmstudio=args.manage_lmstudio)
         if status == "approval_declined":
             _print_scope(pipeline.read_scope())
             print(f"Run folder: {pipeline.folder}")
@@ -470,6 +477,8 @@ def _run(args: argparse.Namespace) -> int:
                 print("The terminal timeout is shorter than the safety reserve. "
                       f"Use a tracked background call with timeout={timeout}.")
             flags = f" --command-timeout {timeout}" if timeout is not None else ""
+            if args.manage_lmstudio:
+                flags += " --manage-lmstudio"
             resume = _folder_command("run --resume", pipeline.folder, flags=flags)
             label = "Full-text work paused" if left is None else f"{left} papers left"
             print(f"{label}; rerun: {resume}")
@@ -485,7 +494,12 @@ def _run(args: argparse.Namespace) -> int:
         if isinstance(cause, RestoreError):
             return _restore_error(cause, pipeline.folder)
         flags = f" --command-timeout {args.command_timeout}" if args.command_timeout is not None else ""
-        return _error(error, _folder_command("run --resume", pipeline.folder, flags=flags))
+        if args.manage_lmstudio:
+            flags += " --manage-lmstudio"
+        retry = _folder_command("run --resume", pipeline.folder, flags=flags)
+        if isinstance(cause, GpuBusy):
+            return _gpu_busy_error(cause, retry)
+        return _error(error, retry)
     return 0
 
 
@@ -699,6 +713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     run.add_argument("--command-timeout", type=int, metavar="SECONDS",
                      help="Timeout allotted by the caller for this invocation (overrides the Hermes default).")
+    run.add_argument("--manage-lmstudio", action="store_true", help="Opt in to unloading and restoring LM Studio for parse.")
     scope = commands.add_parser(
         "scope", help="Show or edit a run awaiting approval.",
         description="Show or edit a run awaiting approval. Numbers refer to the scope before edits.",
@@ -745,7 +760,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                          help="Stop starting papers after M minutes, then restore LM Studio.")
     parsing.add_argument("--force", action="store_true", help="Replace complete MinerU output.")
     parsing.add_argument("--dry-run", action="store_true", help="List selected PDFs without starting MinerU.")
-    parsing.add_argument("--no-lmstudio", action="store_true", help="Refuse GPU conflicts without unloading LM Studio.")
+    parsing.add_argument("--manage-lmstudio", action="store_true", help="Opt in to unloading and restoring LM Studio.")
     restore = commands.add_parser("lmstudio-restore", help="Restore LM Studio models saved by an interrupted parse.")
     restore.add_argument("folder", type=Path)
     provenance = commands.add_parser("provenance", help="Index existing MinerU outputs without running MinerU.")

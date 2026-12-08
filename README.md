@@ -57,16 +57,15 @@ and stop other GPU inference tools. Run
 `research-agent parse <run-folder> --dry-run` to see which library PDFs would
 be parsed, or `research-agent parse <run-folder> --limit 5` to parse up to five.
 Pass `--max-minutes M` to stop starting new papers after M minutes, finish the
-current paper, and restore LM Studio before returning.
+current paper, and return.
 Run long batches in a terminal outside the 10-minute BAP job.
 
-Parse saves the loaded LM Studio model settings, unloads the models, and
-reloads and verifies them when MinerU exits. LM Studio can stay open. Use
-`--no-lmstudio` to keep manual GPU management. If a parse was interrupted
-and left `lmstudio_restore.json`, run
-`research-agent lmstudio-restore <run-folder>`. If the installed tools
-cannot report settings needed for an exact restore, parse leaves the models
-loaded and asks you to unload them by hand.
+By default, parse leaves LM Studio alone and exits with code 4 when the GPU
+is busy. Unload the model in LM Studio before retrying. Use
+`--manage-lmstudio` on `parse` or `run` to opt into saving, unloading, and
+restoring the loaded models. If an opted-in parse leaves
+`lmstudio_restore.json`, run `research-agent lmstudio-restore <run-folder>`.
+The parser stops its owned subprocess tree if a paper times out.
 
 Each successful parse stores `markdown.md`, `middle_json.json`,
 `structured_content.json`, and provenance in

@@ -41,9 +41,9 @@ def stages(tmp_path, monkeypatch):
         (folder / "fetch.json").write_text(json.dumps(report), encoding="utf-8")
         return report
 
-    def parse_run(folder, *, max_minutes, record_state):
+    def parse_run(folder, *, max_minutes, record_state, manage_lmstudio):
         assert read_state(folder)["steps"]["fetch"]["status"] == "done"
-        assert not record_state and max_minutes > 0
+        assert not record_state and max_minutes > 0 and not manage_lmstudio
         report = {"selected": 2, "done": 2, "skipped_already_parsed": 0, "left": 0, "status": "done"}
         (folder / "parse.json").write_text(json.dumps(report), encoding="utf-8")
         return report
@@ -187,11 +187,26 @@ def test_resume_skips_done_steps(stages):
         stage.assert_called_once()
 
 
+def test_run_gpu_refusal_records_state_and_prints_resume(stages, capsys, monkeypatch):
+    stages.parse_run.side_effect = parsing.GpuBusy(4096, ["LM Studio.exe"])
+    monkeypatch.setattr(parsing, "restore_run_models", lambda *_: pytest.fail("unexpected LM Studio restore"))
+    assert main(["run", "Capture"]) == 4
+    folder = run_folder()
+    step = read_state(folder)["steps"]["parse"]
+    assert step["status"] == "failed" and step["exit_code"] == 4
+    assert step["error"].startswith("GPU busy")
+    assert stages.parse_run.call_args.kwargs["manage_lmstudio"] is False
+    assert capsys.readouterr().err.strip() == (
+        "GPU busy (4.0 GB in use by LM Studio.exe). MinerU needs ~5.5 GB. "
+        f'Unload your model in LM Studio, then run: research-agent run --resume "{folder.as_posix()}"'
+    )
+
+
 def test_parse_pause_and_resume_preserve_fetch_and_report_missing(stages, capsys):
     finish = stages.parse_run.side_effect
 
-    def pause(folder, *, max_minutes, record_state):
-        assert max_minutes == 20 and not record_state
+    def pause(folder, *, max_minutes, record_state, manage_lmstudio):
+        assert max_minutes == 20 and not record_state and not manage_lmstudio
         report = {"selected": 2, "done": 1, "skipped_already_parsed": 0, "left": 1, "status": "paused"}
         (folder / "parse.json").write_text(json.dumps(report), encoding="utf-8")
         stages.parse_run.side_effect = finish

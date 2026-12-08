@@ -242,10 +242,11 @@ def _fetch(folder: Path, state: dict) -> dict:
             "selection_limit": FULL_TEXT_LIMIT, "paths": {"fetch": "fetch.json", "missing": "fetch_missing.csv"}}
 
 
-def _parse(folder: Path, state: dict) -> dict:
+def _parse(folder: Path, state: dict, *, manage_lmstudio: bool = False) -> dict:
     from .agents.research.parsing import parse_run
 
-    report = parse_run(folder, max_minutes=state["parse_budget"]["available_minutes"], record_state=False)
+    report = parse_run(folder, max_minutes=state["parse_budget"]["available_minutes"], record_state=False,
+                       manage_lmstudio=manage_lmstudio)
     return {"selected": report["selected"], "parsed": report["done"] + report["skipped_already_parsed"],
             "left": report["left"], "paths": {"parse": "parse.json"}}
 
@@ -391,7 +392,7 @@ class Pipeline:
         _write_json(path, metadata | {"parse_budget": saved})
         return minutes
 
-    def run(self, *, command_timeout: int | None = None) -> str:
+    def run(self, *, command_timeout: int | None = None, manage_lmstudio: bool = False) -> str:
         began = monotonic()
         steps = self.state["steps"]
         for name, _ in STEPS:
@@ -413,7 +414,7 @@ class Pipeline:
                 steps["parse"].update(status="pending", attempts=0)
         from .llm.lmstudio_lifecycle import RESTORE_FILE
 
-        if (self.folder / RESTORE_FILE).is_file():
+        if manage_lmstudio and (self.folder / RESTORE_FILE).is_file():
             from .agents.research.parsing import restore_run_models
 
             restore_run_models(self.folder)
@@ -440,6 +441,7 @@ class Pipeline:
                 continue
             if step["status"] in {"failed", "paused"}:
                 step.update(status="pending", attempts=0, error=None)
+                step.pop("exit_code", None)
             if name in {"fetch", "parse"}:
                 if budget is None:
                     budget = parse_budget(command_timeout)
@@ -477,13 +479,16 @@ class Pipeline:
                 try:
                     with _measure_step(step):
                         self._save()
-                        result = action(self.folder, self.state)
+                        options = {"manage_lmstudio": manage_lmstudio} if name == "parse" else {}
+                        result = action(self.folder, self.state, **options)
                 except KeyboardInterrupt:
                     self._save()
                     raise
                 except Exception as error:
                     detail = "An HTTP request failed." if isinstance(error, httpx.HTTPError) else str(error)
                     step["error"] = detail or type(error).__name__
+                    if hasattr(error, "exit_code"):
+                        step["exit_code"] = error.exit_code
                     if isinstance(error, RETRYABLE) and step["attempts"] < MAX_ATTEMPTS:
                         self._save()
                         continue

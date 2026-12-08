@@ -29,7 +29,7 @@ Already installed and configured on this PC. The commands below work in bash, cm
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run \"<topic>\" --command-timeout 1500", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, timeout=1500, notify=True, pty=False)
    ```
 
-2. Wait for the completion notification during parsing, when Qwen is temporarily unloaded. Otherwise poll at most once per minute. Read the log once at completion if the poll omits the output. After a successful call, check `status` and repeat step 4 until parsing is done. On exit code 3, keep the run folder from the `Run folder:` line, show the saved scope and ask what the user wants to change. On exit code 2, show the CLI error and follow its `Next:` line.
+2. Wait for the completion notification or poll at most once per minute. Read the log once at completion if the poll omits the output. After a successful call, check `status` and repeat step 4 until parsing is done. On exit code 3, show the saved scope and ask what the user wants to change. On exit code 4 or a “GPU busy” message, tell the user to unload their model in LM Studio, relay the retry command, and wait for their confirmation. For other errors, show the CLI error and its `Next:` line.
 
    ```python
    process(action="poll", session_id="<session ID>")
@@ -42,7 +42,7 @@ Already installed and configured on this PC. The commands below work in bash, cm
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe scope \"<run folder>\" --add-query \"carbon capture sorbent stability\"", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=False, pty=False)
    ```
 
-4. Resume after a scope edit, a clean time-budget pause, or when the user asks to retry. Use forward slashes in folder paths and monitor the session as in step 2. A pending scope opens the pop-up during resume. Keep the background timeout and CLI budget equal. Fetch selects up to 40 screened-in papers and saves open-access PDFs to the library. Parse reuses finished papers and restores Qwen before returning.
+4. Resume after a scope edit, a clean time-budget pause, or when the user asks to retry. Use forward slashes in folder paths and monitor the session as in step 2. A pending scope opens the pop-up during resume. Keep the background timeout and CLI budget equal. Fetch selects up to 40 screened-in papers and saves open-access PDFs to the library. Parse reuses finished papers and refuses a busy GPU.
 
    ```python
    terminal(command="D:/CodeDevelopment/AgenticSystem/research-agent/.venv/Scripts/research-agent.exe run --resume \"<run folder>\" --command-timeout 1500", workdir="D:/CodeDevelopment/AgenticSystem/research-agent", background=True, timeout=1500, notify=True, pty=False)
@@ -59,8 +59,8 @@ Already installed and configured on this PC. The commands below work in bash, cm
 7. When parsing is done, report the CLI summary, including fetch and parse counts. Missing PDFs don't block completion. Tell the user the missing count and reasons, the path to `fetch_missing.csv`, and to place obtainable PDFs in `data/library/_drop/` using the listed filenames. Relay the fetch command printed by the CLI.
 8. Keep paper output files such as `screened.jsonl` and `candidates.jsonl` closed. Only if the user explicitly asks for a list may you read the titles and years needed for it. Never rank or summarise papers or report findings, numbers, or mechanisms from papers or abstracts.
 9. If asked what the papers say, explain that verified evidence comes from the evidence ledger in later pipeline steps, which are still pending.
-10. If a command fails, follow the `Next:` line of its error. Never try another way.
-11. Never pass `--no-lmstudio` to parse or terminate a running parse to check its progress.
+10. Follow the CLI's next command only when it complies with these rules. Relay any model recovery command to the user for them to run.
+11. Never pass `--manage-lmstudio`, unload or load a model, or kill a process yourself.
 
 ## Run status
 

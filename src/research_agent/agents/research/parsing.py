@@ -5,6 +5,8 @@ import re
 import shutil
 import stat
 import subprocess
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -14,7 +16,7 @@ from ...llm.lmstudio_lifecycle import ModelLifecycleError, mineru_gpu, restore_m
 from ...pipeline import _now, _read_json, _write_json
 from .fetching import LIBRARY, _library_lock, library_key
 from .models import Candidate
-from .parse_runner import RUNNER, invoke
+from .parse_runner import RUNNER, invoke, owned_output
 from .provenance import INDEX, build_provenance
 
 ARTIFACTS = ("markdown.md", "middle_json.json", "structured_content.json")
@@ -25,6 +27,14 @@ class ParseError(Exception):
     """A parse error with context safe to print on the CLI."""
 
 
+class GpuBusy(ParseError):
+    exit_code = 4
+
+    def __init__(self, usage: int, processes: list[str]) -> None:
+        holder = ", ".join(processes) or "unattributed GPU allocations"
+        super().__init__(f"GPU busy ({usage / 1024:.1f} GB in use by {holder}). MinerU needs ~5.5 GB.")
+
+
 def restore_run_models(folder: Path, *, library: Path = LIBRARY) -> None:
     with _library_lock(library):
         restore_models(folder)
@@ -32,45 +42,64 @@ def restore_run_models(folder: Path, *, library: Path = LIBRARY) -> None:
 
 def _gpu_state(deadline: float | None = None) -> tuple[int, str]:
     def timeout() -> float:
-        return 10 if deadline is None else min(10, max(0.001, deadline - monotonic()))
+        return 60 if deadline is None else min(60, max(0.001, deadline - monotonic()))
 
     try:
-        memory = subprocess.check_output(
+        memory = owned_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True, stderr=subprocess.DEVNULL, timeout=timeout(),
+            stderr=subprocess.DEVNULL, timeout=timeout(),
         )
-        processes = subprocess.check_output(
-            ["nvidia-smi"], text=True, stderr=subprocess.DEVNULL, timeout=timeout(),
+        processes = owned_output(
+            ["nvidia-smi"], stderr=subprocess.DEVNULL, timeout=timeout(),
         )
         usage = [int(line) for line in memory.splitlines()]
         if not usage:
             raise ValueError("empty GPU response")
+    except subprocess.TimeoutExpired as error:
+        raise ParseError(f"nvidia-smi timed out after {error.timeout:g} seconds. Its process tree was stopped.") from error
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise ParseError("Could not check GPU usage. Make sure nvidia-smi is available on PATH.") from error
     return max(usage), processes
+
+
+_GPU_LINE = re.compile(r"^\|\s*\d+\s+\S+\s+\S+\s+\d+\s+(C\+G|C|G)\s+(.+?)\s+(N/A|\d+\s*MiB)\s*\|")
+_LMSTUDIO = re.compile(r"(?i)\b(?:lm[\s_-]*studio|lms)(?:\.exe)?\b")
+_GPU_TOOL = re.compile(r"(?i)\b(?:ollama|llama-server|pythonw?)(?:\.exe)?\b")
+
+
+def _busy_processes(report: str, lmstudio_empty: bool) -> list[str]:
+    busy = []
+    for line in report.splitlines():
+        row = _GPU_LINE.match(line)
+        kind, process, memory = row.groups() if row else ("", line, "N/A")
+        lmstudio = _LMSTUDIO.search(process)
+        tool = _GPU_TOOL.search(process)
+        if lmstudio and lmstudio_empty:
+            continue
+        if memory == "0MiB" or memory == "0 MiB":
+            continue
+        # WDDM hides per-process memory. Refuse known inference tools and
+        # compute-only processes even then, without counting ordinary desktop rows.
+        if lmstudio or tool or kind == "C" or memory != "N/A":
+            name = re.split(r"[/\\]", process.strip())[-1]
+            busy.append(name)
+    return list(dict.fromkeys(busy))
 
 
 def _gpu_guard(*, lmstudio_empty: bool = False, lms_missing: bool = False,
                deadline: float | None = None, baseline: int | None = None) -> None:
     while True:
         usage, processes = _gpu_state(deadline)
-        lmstudio = re.search(r"(?i)\b(?:lm[\s_-]*studio|lms)(?:\.exe)?\b", processes)
-        other = re.search(r"(?i)\b(?:ollama|llama-server|pythonw?)(?:\.exe)?\b", processes)
-        busy = other or (lmstudio if not lmstudio_empty else None)
-        if usage <= 6000 and not busy and (baseline is None or usage < baseline):
+        busy = _busy_processes(processes, lmstudio_empty)
+        if usage <= 6 * 1024 and not busy and (baseline is None or usage < baseline):
             return
         if not busy and deadline is not None and monotonic() < deadline:
             sleep(min(1, max(0, deadline - monotonic())))
             continue
-        detail = f"GPU in use ({usage} MiB VRAM)"
-        if busy:
-            detail += f", competing process {busy.group()}"
-        elif baseline is not None and usage >= baseline:
-            detail += f", usage did not fall below the {baseline} MiB pre-unload baseline"
         if lms_missing:
-            raise ParseError(f"{detail}. Install or enable the lms CLI, or unload LM Studio models by hand "
+            raise ParseError(f"{GpuBusy(usage, busy)} Install or enable the lms CLI, or unload LM Studio models by hand "
                              "and stop other GPU tools.")
-        raise ParseError(f"{detail}. Unload LM Studio models (lms unload --all) and stop other GPU tools.")
+        raise GpuBusy(usage, busy)
 
 
 def _unpack(archive: Path, output: Path) -> None:
@@ -236,7 +265,8 @@ def backfill_provenance(folder: Path, *, library: Path = LIBRARY, force: bool = 
     return results
 
 
-def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, recover: bool) -> dict:
+def _selection(folder: Path, library: Path, limit: int | None, force: bool,
+               *, repairs: list[Callable[[], object]] | None = None) -> dict:
     forced = set()
     if force and (previous_report := folder / "parse.json").is_file():
         last = _read_json(previous_report)
@@ -248,11 +278,11 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
     for entry in _entries(folder, library):
         key = entry.name
         current, previous = entry / "mineru", entry / "_mineru-previous"
-        if recover and previous.exists():
+        if repairs is not None and previous.exists():
             if current.exists():
-                shutil.rmtree(previous)
+                repairs.append(partial(shutil.rmtree, previous))
             else:
-                previous.rename(current)
+                repairs.append(partial(previous.rename, current))
         status = "pending"
         if not _has_pdf(entry):
             status = "missing PDF"
@@ -260,10 +290,13 @@ def _selection(folder: Path, library: Path, limit: int | None, force: bool, *, r
         elif not force or key in forced:
             meta = _validated_meta(entry)
             existing = previous if not current.exists() and previous.exists() else current
-            if recover and (manifest := _parsed_manifest(existing, meta.get("sha256"))) is not None:
-                if not _has_provenance(existing, manifest):
-                    build_provenance(existing, manifest)
-            if _complete(existing, meta.get("sha256")):
+            complete = _complete(existing, meta.get("sha256"))
+            if not complete and repairs is not None:
+                manifest = _parsed_manifest(existing, meta.get("sha256"))
+                if manifest is not None:
+                    repairs.append(partial(build_provenance, current, manifest))
+                    complete = True
+            if complete:
                 status = "already parsed"
                 report["skipped_already_parsed"] += 1
                 if force:
@@ -304,40 +337,55 @@ def _update_state(folder: Path, report: dict) -> None:
             started_at=report["started_at"], finished_at=report["finished_at"],
             seconds=step.get("seconds", 0) + report["seconds"], paths={"parse": "parse.json"},
         )
+        if "exit_code" in report:
+            step["exit_code"] = report["exit_code"]
+        else:
+            step.pop("exit_code", None)
         if "step_order" in state and "parse" not in state["step_order"]:
             state["step_order"].append("parse")
         state["updated_at"] = report["finished_at"]
         _write_json(path, state)
     elif (path := folder / "run.json").is_file():
         state = _read_json(path)
-        state["parse"] = {key: report[key] for key in ("status", "started_at", "finished_at", "seconds")}
+        state["parse"] = {key: report[key] for key in
+                          ("status", "started_at", "finished_at", "seconds", "error", "exit_code")
+                          if key in report}
         _write_json(path, state)
 
 
 def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mineru_setup"),
               limit: int | None = None, force: bool = False, dry_run: bool = False,
-              no_lmstudio: bool = False, max_minutes: float | None = None,
+              manage_lmstudio: bool = False, max_minutes: float | None = None,
               record_state: bool = True) -> dict:
     if limit is not None and limit < 1:
         raise ParseError("--limit must be at least 1.")
     if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes < 0):
         raise ParseError("--max-minutes must be a finite non-negative number.")
     if dry_run:
-        return _selection(folder, library, limit, force, recover=False)
+        return _selection(folder, library, limit, force)
     began, started_at = monotonic(), _now()
     deadline = None if max_minutes is None else began + max_minutes * 60
     library, setup = library.resolve(), setup.resolve()
     library.mkdir(parents=True, exist_ok=True)
     with _library_lock(library):
-        report = _selection(folder, library, limit, force, recover=True)
+        repairs = []
+        report = _selection(folder, library, limit, force, repairs=repairs)
         report.update(started_at=started_at, max_minutes=max_minutes)
         _checkpoint(folder, report, began, status="running")
         try:
-            if report["selected"] and (deadline is None or monotonic() < deadline):
-                with mineru_gpu(folder, manage=not no_lmstudio, check=_gpu_guard, measure=_gpu_state):
+            if not report["selected"]:
+                for repair in repairs:
+                    repair()
+            elif deadline is None or monotonic() < deadline:
+                with mineru_gpu(folder, manage=manage_lmstudio, check=_gpu_guard, measure=_gpu_state):
+                    for repair in repairs:
+                        repair()
                     _parse_selected(folder, library, setup, report, began, deadline)
-        except (ParseError, ModelLifecycleError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        except (ParseError, ModelLifecycleError, OSError, ValueError, KeyError, TypeError,
+                subprocess.SubprocessError, KeyboardInterrupt) as error:
             report["error"] = str(error) or "Interrupted"
+            if isinstance(error, GpuBusy):
+                report["exit_code"] = error.exit_code
             report["current_paper"] = None
             _checkpoint(folder, report, began, status="failed")
             if record_state:
@@ -351,9 +399,11 @@ def parse_run(folder: Path, *, library: Path = LIBRARY, setup: Path = Path("mine
 
 def _parse_selected(folder: Path, library: Path, setup: Path, report: dict,
                     began: float, deadline: float | None) -> None:
-    commit = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=setup, text=True, stderr=subprocess.DEVNULL,
-    ).strip()
+    try:
+        commit = owned_output(["git", "rev-parse", "HEAD"], cwd=setup, stderr=subprocess.DEVNULL,
+                              timeout=30).strip()
+    except subprocess.TimeoutExpired as error:
+        raise ParseError("git rev-parse timed out after 30 seconds. Its process tree was stopped.") from error
     for row in report["papers"]:
         if row["status"] != "pending":
             continue

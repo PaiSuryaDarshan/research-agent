@@ -9,7 +9,7 @@ import runpy
 import signal
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import wintypes
 from uuid import uuid4
 
@@ -82,40 +82,71 @@ def _join_job(name: str) -> None:
         kernel.CloseHandle(handle)
 
 
+def run_owned(command: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
+    """Give a bounded command and its descendants a private process tree."""
+    windows = os.name == "nt"
+    child = None
+    try:
+        with (_windows_job() if windows else nullcontext(None)) as job:
+            launch = ([sys.executable, "-B", str(Path(__file__).resolve()), "--owned-job", job, *command]
+                      if windows else command)
+            child = subprocess.Popen(launch, stdin=subprocess.DEVNULL, start_new_session=not windows, **options)
+            try:
+                stdout, stderr = child.communicate(timeout=timeout)
+                return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired as error:
+                raise subprocess.TimeoutExpired(command, timeout, error.output, error.stderr) from error
+            finally:
+                if not windows:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+    finally:
+        if child is not None:
+            # The Windows job closes first. Only the interpreter redirector may
+            # be outside it, so explicitly reap that bounded process too.
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+def owned_output(command: list[str], *, timeout: float, **options) -> str:
+    result = run_owned(command, timeout=timeout, stdout=subprocess.PIPE, text=True, **options)
+    result.check_returncode()
+    return result.stdout
+
+
 def invoke(setup: Path, pdf: Path, output: Path) -> int:
     windows = os.name == "nt"
     python = setup / ".venvs/mineru-cuda" / ("Scripts/python.exe" if windows else "bin/python")
     dev = setup / ".venvs/dev" / ("Scripts/python.exe" if windows else "bin/python")
     if not all(path.is_file() for path in (python, dev, setup / ENTRY)):
         raise FileNotFoundError("Build the copied MinerU and dev environments as in mineru_setup/REPRODUCTION.md.")
+    try:
+        pages = int(owned_output(
+            [str(dev), "-B", "-c",
+             "import sys, pymupdf; print(pymupdf.open(sys.argv[1]).page_count)", str(pdf)],
+            cwd=setup, stderr=subprocess.DEVNULL, timeout=30,
+        ).strip())
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("PDF page count timed out after 30 seconds.") from error
+    except (subprocess.CalledProcessError, ValueError) as error:
+        raise ValueError("Could not determine the PDF page count with the copied MinerU dev environment.") from error
+    if pages < 1:
+        raise ValueError("The input PDF has no pages.")
+    timeout = max(15 * 60, pages * 60)
     command = [str(python), "-B", str(Path(__file__).resolve()), str(pdf), str(output)]
     with (output / "launcher.log").open("wb") as log:
-        options = {"cwd": setup, "stdout": log, "stderr": subprocess.STDOUT}
-        if windows:
-            with _windows_job() as job:
-                child = subprocess.Popen([*command, job], **options)
-                try:
-                    return child.wait()
-                except KeyboardInterrupt:
-                    # The venv Python redirector may be outside the job.
-                    child.kill()
-                    child.wait()
-                    raise
-        child = subprocess.Popen(command, start_new_session=True, **options)
         try:
-            return child.wait()
-        finally:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
+            return run_owned(command, cwd=setup, stdout=log, stderr=subprocess.STDOUT,
+                             timeout=timeout).returncode
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f"MinerU timed out after {timeout} seconds. Its process tree was stopped.") from error
 
 
 def _launch() -> None:
-    pdf, output, *job = sys.argv[1:]
-    if job:
-        _join_job(job[0])
+    pdf, output = sys.argv[1:]
     root = Path.cwd()
     sys.path.insert(0, str(root))
     from runners.runtime import configs, environment
@@ -135,4 +166,7 @@ def _launch() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--owned-job":
+        _join_job(sys.argv[2])
+        raise SystemExit(subprocess.call(sys.argv[3:], stdin=subprocess.DEVNULL))
     _launch()
