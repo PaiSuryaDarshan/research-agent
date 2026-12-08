@@ -23,3 +23,12 @@ outputs/
 benchmark/results/raw/
 benchmark/screening/*.csv
 pytest-cache-files-*/
+
+# MinerU setup (copied from parser-benchmark-reboot)
+.venvs/
+build/
+*.bin
+*.pt
+models/
+_models/
+llama-cuda/

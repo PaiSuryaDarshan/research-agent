@@ -1,0 +1,17 @@
+{
+  "tag": "b10000",
+  "assets": [
+    {
+      "name": "cudart-llama-bin-win-cuda-13.3-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b10000/cudart-llama-bin-win-cuda-13.3-x64.zip",
+      "size": 390970417,
+      "sha256": "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e"
+    },
+    {
+      "name": "llama-b10000-bin-win-cuda-13.3-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b10000/llama-b10000-bin-win-cuda-13.3-x64.zip",
+      "size": 145609300,
+      "sha256": "52612eb890cac41d4bdf35e56b82a45467af74986aff9a5b118f0c63b921ce59"
+    }
+  ]
+}

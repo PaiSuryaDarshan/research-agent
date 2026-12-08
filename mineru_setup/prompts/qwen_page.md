@@ -1,0 +1,1 @@
+Transcribe this academic PDF page faithfully in reading order. Return only Markdown, with LaTeX for inline and display maths and HTML tables including rowspan/colspan. Preserve captions. Use image placeholder links, never inline base64. Do not explain, summarise, invent, or complete missing text. Mark illegible text [illegible]. Do not include reasoning or commentary.

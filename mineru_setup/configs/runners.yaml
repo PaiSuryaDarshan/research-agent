@@ -1,0 +1,197 @@
+runners:
+  p0_pymupdf:
+    venv: .venvs/pymupdf
+    command: runners/p0_pymupdf.py
+    mode: text
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - pymupdf
+    track: core
+  p0b_pymupdf4llm:
+    venv: .venvs/pymupdf
+    command: runners/p0b_pymupdf4llm.py
+    mode: markdown
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - pymupdf
+    - pymupdf4llm
+    use_layout: false
+    track: core
+  p1_docling_cpu:
+    venv: .venvs/docling
+    command: runners/p1_docling_cpu.py
+    mode: standard
+    do_formula_enrichment: true
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - docling
+    - docling-core
+    - torch
+    - onnxruntime
+    - rapidocr
+    ocr_engine: rapidocr
+    image_export: referenced
+    track: core
+  p2_mineru_basic:
+    venv: .venvs/mineru
+    command: runners/p2_mineru_basic.py
+    mode: basic
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - mineru
+    - torch
+    - onnxruntime
+    - llama-cpp-python
+    track: core
+  p2_mineru_standard:
+    venv: .venvs/mineru
+    command: runners/p2_mineru_standard.py
+    mode: standard
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - mineru
+    - torch
+    - onnxruntime
+    - llama-cpp-python
+    track: core
+  p3_marker_fast:
+    venv: .venvs/marker
+    command: runners/p3_marker_fast.py
+    mode: fast
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - marker-pdf
+    - torch
+    - onnxruntime
+    - indra-ocr
+    - surya-ocr
+    extract_images: true
+    track: core
+  p4_qwen_vlm:
+    venv: .venvs/qwen
+    command: runners/p4_qwen_vlm.py
+    mode: page
+    device: cpu
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - openai
+    - pymupdf
+    base_url: http://localhost:1234/v1
+    model: null
+    quantisation: unknown
+    dpi: 150
+    temperature: 0
+    enable_thinking: false
+    max_tokens: 8192
+    track: vlm
+  p1_docling_cuda:
+    venv: .venvs/docling-cuda
+    command: runners/p1_docling_cuda.py
+    mode: standard
+    do_formula_enrichment: true
+    device: cuda
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - docling
+    - docling-core
+    - torch
+    - rapidocr
+    - onnxruntime-gpu
+    ocr_engine: rapidocr
+    image_export: referenced
+    track: speed
+    base_runner: p1_docling_cpu
+    vram_limit_mib: 15800
+    llama_binary: .tmp/llama-cuda/b10000/llama-server.exe
+    llama_context: 16384
+    llama_cuda_runtime: '13.3'
+  p2_mineru_standard_cuda:
+    venv: .venvs/mineru-cuda
+    command: runners/p2_mineru_standard_cuda.py
+    mode: standard
+    device: cuda
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - mineru
+    - torch
+    - llama-cpp-python
+    - onnxruntime-gpu
+    track: speed
+    base_runner: p2_mineru_standard
+    vram_limit_mib: 15800
+    llama_binary: .tmp/llama-cuda/b10000/llama-server.exe
+    llama_context: 16384
+    llama_cuda_runtime: '13.3'
+  p2_mineru_advanced_cuda:
+    venv: .venvs/mineru-cuda
+    command: runners/p2_mineru_advanced_cuda.py
+    mode: advanced
+    device: cuda
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - mineru
+    - torch
+    - llama-cpp-python
+    - onnxruntime-gpu
+    track: best_mode
+    base_runner: p2_mineru_standard
+    vram_limit_mib: 15800
+    llama_binary: .tmp/llama-cuda/b10000/llama-server.exe
+    llama_context: 16384
+    llama_cuda_runtime: '13.3'
+  p3_marker_fast_cuda:
+    venv: .venvs/marker-cuda
+    command: runners/p3_marker_fast_cuda.py
+    mode: fast
+    device: cuda
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - marker-pdf
+    - torch
+    - indra-ocr
+    - surya-ocr
+    - onnxruntime-gpu
+    extract_images: true
+    track: speed
+    base_runner: p3_marker_fast
+    vram_limit_mib: 15800
+    llama_binary: .tmp/llama-cuda/b10000/llama-server.exe
+    llama_context: 16384
+    llama_cuda_runtime: '13.3'
+  p3_marker_balanced_cuda:
+    venv: .venvs/marker-cuda
+    command: runners/p3_marker_balanced_cuda.py
+    mode: balanced
+    device: cuda
+    page_timeout: 300
+    document_timeout: 3600
+    packages:
+    - marker-pdf
+    - torch
+    - indra-ocr
+    - surya-ocr
+    - onnxruntime-gpu
+    extract_images: true
+    track: best_mode
+    base_runner: p3_marker_fast
+    vram_limit_mib: 15800
+    llama_binary: .tmp/llama-cuda/b10000/llama-server.exe
+    llama_context: 16384
+    llama_cuda_runtime: '13.3'
