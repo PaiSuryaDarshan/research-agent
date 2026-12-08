@@ -176,6 +176,31 @@ def test_dry_run_and_no_loaded_model(setup, monkeypatch, capsys):
     assert not client.prompts
 
 
+def test_budget_pauses_between_chunks_and_reuses_checkpoint(setup, monkeypatch):
+    folder, _, client, write_paper = setup
+    write_paper(two_sections=True)
+    clock = [0.]
+    monkeypatch.setattr(extraction, "perf_counter", lambda: clock[0])
+    chat = client.chat_json
+
+    def advance(*args):
+        clock[0] += 61
+        return chat(*args)
+
+    monkeypatch.setattr(client, "chat_json", advance)
+    client.responses = [{"claims": [CLAIM]}, {"claims": []}]
+    report = run(setup, max_minutes=1)
+    assert report["status"] == "paused"
+    assert report["chunks_done"] == 1
+    assert len(client.prompts) == 1
+    report = run(setup, max_minutes=1)
+    assert report["status"] == "complete"
+    assert report["chunks_done"] == 2
+    assert len(client.prompts) == 2
+    assert "The cell was cycled." in client.prompts[-1][1]
+    assert len(records(folder)) == 1
+
+
 def test_mineru_guard_checks_executable_path(monkeypatch):
     monkeypatch.setattr(extraction, "owned_output", lambda *args, **kwargs: "C:/LM Studio/llama-server.exe")
     extraction._mineru_guard()

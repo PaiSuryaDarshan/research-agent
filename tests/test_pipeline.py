@@ -10,6 +10,7 @@ from research_agent import pipeline
 from research_agent.agents.research import fetching, parsing
 from research_agent.agents.research.models import DiscoveryStats
 from research_agent.cli import main
+from research_agent.ledger import extraction
 from research_agent.llm.lmstudio import LMStudioError
 
 
@@ -48,6 +49,14 @@ def stages(tmp_path, monkeypatch):
         (folder / "parse.json").write_text(json.dumps(report), encoding="utf-8")
         return report
 
+    def extract(folder, *, max_minutes, record_state):
+        assert read_state(folder)["steps"]["parse"]["status"] == "done"
+        assert max_minutes > 0 and not record_state
+        report = {"status": "complete", "papers": [{"status": "complete"}, {"status": "cached"}],
+                  "claims_ok": 7, "claims_flagged": 1, "failures": 0}
+        (folder / "extract.json").write_text(json.dumps(report), encoding="utf-8")
+        return report
+
     actions = SimpleNamespace(
         generate=Mock(return_value=plan),
         confirm_scope=Mock(return_value=True),
@@ -61,8 +70,10 @@ def stages(tmp_path, monkeypatch):
         monkeypatch.setattr(pipeline, name, mock)
     actions.fetch_run = Mock(side_effect=fetch_run)
     actions.parse_run = Mock(side_effect=parse_run)
+    actions.extract = Mock(side_effect=extract)
     monkeypatch.setattr(fetching, "fetch_run", actions.fetch_run)
     monkeypatch.setattr(parsing, "parse_run", actions.parse_run)
+    monkeypatch.setattr(extraction, "extract", actions.extract)
     monkeypatch.setattr(pipeline, "local_client", lambda: nullcontext(SimpleNamespace(
         model="fake-qwen", calls=2, total_tokens_in=30, total_tokens_out=12,
     )))
@@ -78,12 +89,12 @@ def read_state(folder):
     return json.loads((folder / "state.json").read_text(encoding="utf-8"))
 
 
-def test_new_run_opens_popup_once_after_saving_scope(stages):
+def test_new_run_opens_popup_and_hands_off_from_parse_to_extract(stages, capsys):
     def approve(scope):
         folder = run_folder()
         state = read_state(folder)
         assert state["status"] == "awaiting_approval"
-        assert state["step_order"] == ["queries", "approve_scope", "discover", "screen", "fetch", "parse"]
+        assert state["step_order"] == ["queries", "approve_scope", "discover", "screen", "fetch", "parse", "extract"]
         assert state["steps"]["queries"]["status"] == "done"
         saved = json.loads((folder / "scope.json").read_text(encoding="utf-8"))
         assert saved["query_details"][0]["phrases"] == ["capture sorbents"]
@@ -94,7 +105,16 @@ def test_new_run_opens_popup_once_after_saving_scope(stages):
     stages.confirm_scope.side_effect = approve
     assert main(["run", "Capture"]) == 0
     stages.confirm_scope.assert_called_once()
-    assert read_state(run_folder())["status"] == "done"
+    folder = run_folder()
+    assert read_state(folder)["status"] == "paused"
+    stages.extract.assert_not_called()
+    assert f'Parsing done. Load Qwen in LM Studio, then run: research-agent run --resume "{folder.as_posix()}"' in capsys.readouterr().out
+    assert main(["run", "--resume", str(folder)]) == 0
+    assert read_state(folder)["status"] == "done"
+    stages.parse_run.assert_called_once()
+    stages.extract.assert_called_once()
+    assert main(["status", str(folder)]) == 0
+    assert "Extract: complete | papers 2/2 | claims ok 7 | flagged 1 | chunk failures 0" in capsys.readouterr().out
 
 
 def test_resume_opens_popup_and_reuses_options(stages, capsys):
@@ -105,6 +125,7 @@ def test_resume_opens_popup_and_reuses_options(stages, capsys):
     folder = run_folder()
     stages.confirm_scope.reset_mock()
     capsys.readouterr()
+    assert main(["run", "--resume", str(folder)]) == 0
     assert main(["run", "--resume", str(folder)]) == 0
     stages.confirm_scope.assert_called_once()
     state = read_state(folder)
@@ -138,6 +159,7 @@ def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
     monkeypatch.setattr(pipeline, "monotonic", lambda: next(tick))
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
+    assert main(["run", "--resume", str(folder)]) == 0
     steps = read_state(folder)["steps"]
     for name, step in steps.items():
         assert step["started_at"].endswith("+00:00") and step["finished_at"].endswith("+00:00")
@@ -149,7 +171,7 @@ def test_run_records_step_traces_and_status_totals(stages, monkeypatch, capsys):
     assert main(["status", str(folder)]) == 0
     output = capsys.readouterr().out
     assert "seconds: 1.00 | model: fake-qwen | tokens_in: 30 | tokens_out: 12 | calls: 2" in output
-    assert "Totals: 7.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
+    assert "Totals: 8.00 seconds | tokens_in: 60 | tokens_out: 24 | calls: 4" in output
 
 
 def test_run_default_cap_and_screening_progress(stages, capsys):
@@ -183,8 +205,27 @@ def test_resume_skips_done_steps(stages):
     assert main(["run", "Capture"]) == 0
     folder = run_folder()
     assert main(["run", "--resume", str(folder)]) == 0
+    assert main(["run", "--resume", str(folder)]) == 0
     for stage in vars(stages).values():
         stage.assert_called_once()
+
+
+def test_extract_pause_and_no_model_relay(stages, capsys):
+    assert main(["run", "Capture"]) == 0
+    folder = run_folder()
+    resume = ["run", "--resume", str(folder)]
+    completed = stages.extract.side_effect
+    stages.extract.side_effect = [extraction.NoLoadedModel, {"status": "paused"}]
+    assert main(resume) == 2
+    message = f'research-agent run --resume "{folder.as_posix()}"'
+    assert capsys.readouterr().err.strip() == f"No model loaded in LM Studio. Load Qwen, then run: {message}"
+    assert main(resume) == 0
+    assert f"Extraction paused; rerun: {message}" in capsys.readouterr().out
+    assert read_state(folder)["steps"]["extract"]["status"] == "paused"
+    stages.extract.side_effect = completed
+    assert main(resume) == 0
+    assert read_state(folder)["status"] == "done"
+    stages.parse_run.assert_called_once()
 
 
 def test_run_gpu_refusal_records_state_and_prints_resume(stages, capsys, monkeypatch):
@@ -231,7 +272,9 @@ def test_parse_pause_and_resume_preserve_fetch_and_report_missing(stages, capsys
     assert "Parse: paused | selected 2 | parsed 1 | left 1" in output
     assert main(["run", "--resume", str(folder)]) == 0
     state = read_state(folder)
-    assert state["status"] == "done"
+    assert state["status"] == "paused" and state["steps"]["parse"]["status"] == "done"
+    assert main(["run", "--resume", str(folder)]) == 0
+    assert read_state(folder)["status"] == "done"
     assert state["steps"]["parse"]["total_attempts"] == 2
     stages.fetch_run.assert_called_once()
     stages.screen_run.assert_called_once()
@@ -247,7 +290,7 @@ def test_short_hermes_timeout_pauses_before_full_text(stages, monkeypatch, capsy
     assert "--command-timeout 1500" in capsys.readouterr().out
     assert main(["run", "--resume", str(folder), "--command-timeout", "1500"]) == 0
     assert 9 < stages.parse_run.call_args.kwargs["max_minutes"] <= (1500 - 925) / 60
-    assert read_state(folder)["status"] == "done"
+    assert read_state(folder)["status"] == "paused"
 
 
 def test_hermes_terminal_timeout_config_and_fallback(stages, tmp_path, monkeypatch):
@@ -326,6 +369,7 @@ def test_failed_step_gets_fresh_attempts_on_resume(stages, capsys, legacy_checkp
         (folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
     stages.discover.side_effect = None
+    assert main(["run", "--resume", str(folder)]) == 0
     assert main(["run", "--resume", str(folder)]) == 0
     state = read_state(folder)
     assert state["status"] == "done"

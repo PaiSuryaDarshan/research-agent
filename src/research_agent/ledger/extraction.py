@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -205,7 +206,7 @@ def _save_report(folder: Path, report: dict) -> None:
     _write_json(folder / "extract.json", report)
 
 
-def _process_paper(folder, client, prompt, extractor, paper_data, progress, report, force):
+def _process_paper(folder, client, prompt, extractor, paper_data, progress, report, force, deadline):
     entry, markdown, blocks, chunks, fingerprint = paper_data
     identifier = extractor.extractor_id
     ledger = entry / "ledger" / f"{identifier}.jsonl"
@@ -227,6 +228,9 @@ def _process_paper(folder, client, prompt, extractor, paper_data, progress, repo
         path = draft_dir / f"{chunk.start}-{chunk.end}.json"
         result = _read_json(path) if path.is_file() else None
         if result is None or result["error"]:
+            if deadline is not None and perf_counter() >= deadline:
+                progress["status"] = "paused"
+                return
             result = _extract_chunk(client, prompt, chunk, markdown, blocks, entry, extractor)
             _write_json(path, result)
         saved_records = [LedgerRecord.model_validate(data) for data in result["records"]]
@@ -247,9 +251,11 @@ def _process_paper(folder, client, prompt, extractor, paper_data, progress, repo
     _save_report(folder, report)
 
 
-def _finish_report(folder: Path, report: dict, started: float) -> None:
+def _finish_report(folder: Path, report: dict, started: float, record_state: bool) -> None:
     report.update(finished_at=_now(), seconds=round(perf_counter() - started, 3))
     _save_report(folder, report)
+    if not record_state:
+        return
     fields = {key: report[key] for key in ("status", "started_at", "finished_at", "seconds", "error") if key in report}
     path = folder / "state.json"
     if path.is_file():
@@ -269,10 +275,14 @@ def _finish_report(folder: Path, report: dict, started: float) -> None:
 
 
 def extract(folder: Path, *, library: Path = LIBRARY, limit: int | None = None,
-            force: bool = False, dry_run: bool = False) -> dict:
+            force: bool = False, dry_run: bool = False, max_minutes: float | None = None,
+            record_state: bool = True) -> dict:
     if limit is not None and limit < 1:
         raise ValueError("--limit must be at least 1.")
     started = perf_counter()
+    if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes < 0):
+        raise ValueError("--max-minutes must be a finite non-negative number.")
+    deadline = None if max_minutes is None else started + max_minutes * 60
     report = {"status": "running", "started_at": _now(), "papers": []}
 
     def plan():
@@ -310,13 +320,18 @@ def extract(folder: Path, *, library: Path = LIBRARY, limit: int | None = None,
                     report["extractor_id"] = extractor.extractor_id
                     for paper_data, progress in zip(data, report["papers"], strict=True):
                         _process_paper(folder, client, prompt_bytes.decode("utf-8"),
-                                       extractor, paper_data, progress, report, force)
-            report["status"] = "partial" if report["failures"] else "complete"
+                                       extractor, paper_data, progress, report, force, deadline)
+                        if progress["status"] == "paused":
+                            break
+            if any(paper["status"] == "paused" for paper in report["papers"]):
+                report["status"] = "paused"
+            else:
+                report["status"] = "partial" if report["failures"] else "complete"
         except (Exception, KeyboardInterrupt) as error:
             report.update(status="failed", error=str(error) or type(error).__name__)
             raise
         finally:
-            _finish_report(folder, report, started)
+            _finish_report(folder, report, started, record_state)
     if data:
         ledger_check(folder, library=library, extractor_id=report["extractor_id"], recheck=False)
     return report

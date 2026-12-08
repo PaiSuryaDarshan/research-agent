@@ -242,13 +242,22 @@ def _fetch(folder: Path, state: dict) -> dict:
             "selection_limit": FULL_TEXT_LIMIT, "paths": {"fetch": "fetch.json", "missing": "fetch_missing.csv"}}
 
 
-def _parse(folder: Path, state: dict, *, manage_lmstudio: bool = False) -> dict:
+def _parse(folder: Path, state: dict) -> dict:
     from .agents.research.parsing import parse_run
 
     report = parse_run(folder, max_minutes=state["parse_budget"]["available_minutes"], record_state=False,
-                       manage_lmstudio=manage_lmstudio)
+                       manage_lmstudio=False)
     return {"selected": report["selected"], "parsed": report["done"] + report["skipped_already_parsed"],
             "left": report["left"], "paths": {"parse": "parse.json"}}
+
+
+def _extract(folder: Path, state: dict) -> dict:
+    from .ledger.extraction import extract
+
+    report = extract(folder, max_minutes=state["parse_budget"]["available_minutes"], record_state=False)
+    if report["status"] == "partial":
+        raise PipelineError(f"{report['failures']} extraction chunk(s) failed. See extract.json.")
+    return {"paused": report["status"] == "paused", "paths": {"extract": "extract.json"}}
 
 
 STEPS = [
@@ -258,6 +267,7 @@ STEPS = [
     ("screen", _screen),
     ("fetch", _fetch),
     ("parse", _parse),
+    ("extract", _extract),
 ]
 
 
@@ -392,7 +402,7 @@ class Pipeline:
         _write_json(path, metadata | {"parse_budget": saved})
         return minutes
 
-    def run(self, *, command_timeout: int | None = None, manage_lmstudio: bool = False) -> str:
+    def run(self, *, command_timeout: int | None = None) -> str:
         began = monotonic()
         steps = self.state["steps"]
         for name, _ in STEPS:
@@ -412,12 +422,7 @@ class Pipeline:
             if fetch_limit is not None and fetch_limit < FULL_TEXT_LIMIT:
                 steps["fetch"].update(status="pending", attempts=0)
                 steps["parse"].update(status="pending", attempts=0)
-        from .llm.lmstudio_lifecycle import RESTORE_FILE
-
-        if manage_lmstudio and (self.folder / RESTORE_FILE).is_file():
-            from .agents.research.parsing import restore_run_models
-
-            restore_run_models(self.folder)
+                steps["extract"].update(status="pending", attempts=0)
         if self.state["status"] == "done" and all(steps[name]["status"] == "done" for name, _ in STEPS):
             return "done"
         # A failed query generation may have no scope yet. It must be able to retry.
@@ -442,11 +447,11 @@ class Pipeline:
             if step["status"] in {"failed", "paused"}:
                 step.update(status="pending", attempts=0, error=None)
                 step.pop("exit_code", None)
-            if name in {"fetch", "parse"}:
+            if name in {"fetch", "parse", "extract"}:
                 if budget is None:
                     budget = parse_budget(command_timeout)
                 remaining = self._record_parse_budget(budget, began)
-                if name == "fetch" and remaining <= 0:
+                if remaining <= 0:
                     self.state["status"] = "paused"
                     self._save()
                     return "paused"
@@ -479,8 +484,7 @@ class Pipeline:
                 try:
                     with _measure_step(step):
                         self._save()
-                        options = {"manage_lmstudio": manage_lmstudio} if name == "parse" else {}
-                        result = action(self.folder, self.state, **options)
+                        result = action(self.folder, self.state)
                 except KeyboardInterrupt:
                     self._save()
                     raise
@@ -495,13 +499,17 @@ class Pipeline:
                     self.state["status"] = step["status"] = "failed"
                     self._save()
                     raise StepFailed(name, error) from error
-                paused = name == "parse" and result["left"] > 0
+                paused = (name == "parse" and result["left"] > 0) or result.pop("paused", False)
                 step.update(result, status="paused" if paused else "done", error=None)
                 if paused:
                     self.state["status"] = "paused"
                 self._save()
                 if paused:
                     return "paused"
+                if name == "parse":
+                    self.state["status"] = "paused"
+                    self._save()
+                    return "parsing_done"
                 break
 
         self.state["status"] = "done"

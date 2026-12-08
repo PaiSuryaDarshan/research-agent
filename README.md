@@ -7,7 +7,7 @@ A science research agent designed to turn a topic into a rigorous review with tr
 - **Writer** drafts the review and makes targeted revisions.
 - **Editor** verifies citations and quotations and reviews the draft against acceptance criteria.
 
-The CLI currently takes a topic through scope approval, discovery, screening, full-text fetch, and PDF parsing.
+The CLI takes a topic through scope approval, discovery, screening, full-text fetch, PDF parsing, and evidence extraction.
 
 ## Install and run
 
@@ -27,12 +27,15 @@ The available setups are `premium`, `optimized`, `budget`, and `local`. The defa
 40 kept papers and parses the PDFs available in the library. Missing PDFs
 are listed in `fetch_missing.csv` and don't block completion.
 
-Parsing can take several resume calls. Hermes uses a tracked background call
+Unload Qwen in LM Studio for parsing. When parsing finishes, load Qwen again
+and resume to extract evidence into the ledger. Both steps can take several
+resume calls. Check `research-agent status <run-folder>` for extraction progress.
+Hermes uses a tracked background call
 with a 1,500-second budget and passes `--command-timeout 1500` to the CLI.
-The pipeline reserves five minutes plus 625 seconds for the last paper and
-restoration, accounting for work already done in the invocation. Without an
+The pipeline reserves five minutes plus 625 seconds for in-flight work,
+accounting for time already spent in the invocation. Without an
 explicit budget, it reads the Hermes terminal timeout or uses a recorded
-20-minute parse budget when the timeout is unavailable.
+20-minute budget when the timeout is unavailable.
 
 ## Fetching full texts
 
@@ -62,7 +65,7 @@ Run long batches in a terminal outside the 10-minute BAP job.
 
 By default, parse leaves LM Studio alone and exits with code 4 when the GPU
 is busy. Unload the model in LM Studio before retrying. Use
-`--manage-lmstudio` on `parse` or `run` to opt into saving, unloading, and
+`--manage-lmstudio` on standalone `parse` to opt into saving, unloading, and
 restoring the loaded models. If an opted-in parse leaves
 `lmstudio_restore.json`, run `research-agent lmstudio-restore <run-folder>`.
 The parser stops its owned subprocess tree if a paper times out.
@@ -87,7 +90,7 @@ already parsed PDFs without running MinerU.
 
 Load Qwen in LM Studio yourself, then run `research-agent extract <run folder>`. Extraction reads MinerU's indexed text in section-sized chunks and checks each claim against its source. It retries failed checks once and keeps unresolved claims flagged. Each paper's records are stored under `data/library/<key>/ledger/`. The run contains `extract.json` for progress and `ledger.jsonl` plus `ledger_manifest.json` for the merged records and their sources.
 
-Rerun the same command to continue from saved chunks. Use `--limit N` to consider the first N parsed papers, `--force` to rebuild the selected papers, or `--dry-run` to list chunk and token estimates without calling LM Studio.
+Rerun the same command to continue from saved chunks. Use `--limit N` to consider the first N parsed papers, `--force` to rebuild the selected papers, `--max-minutes M` to stop starting new chunks after M minutes, or `--dry-run` to list chunk and token estimates without calling LM Studio.
 
 Each JSONL row describes one claim. The draft schema lives in
 [ledger/schema.py](src/research_agent/ledger/schema.py).
@@ -106,6 +109,16 @@ Run `research-agent ledger-check <run-folder>` to recheck existing records
 and refresh `ledger.jsonl` and its source list, `ledger_manifest.json`.
 Use `--extractor-id` to select one extractor's records. For a normalised
 match, the offsets identify the verbatim span in the saved Markdown.
+
+### Grading the ledger (D-023)
+
+Run `research-agent ledger-sample <run-folder> --n 50 --seed 1` to sample both ok
+and flagged ledger records into `grading/ledger_sample_v1.csv` and a Markdown
+companion with the grading guide. Use `--out <new.csv>` to create another sheet.
+Grade the CSV against the papers, then run `research-agent eval-ledger <csv>`.
+It reports grade percentages, number-error rate, error counts, and the ok and
+flagged breakdown, and writes a `.summary.json` file next to the CSV. The
+provisional bar is at least 90% correct and at most 2% with a number error.
 
 ## Running tests
 

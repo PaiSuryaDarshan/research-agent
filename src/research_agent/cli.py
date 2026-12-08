@@ -1,4 +1,5 @@
 import argparse
+import csv
 import math
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from .benchmark_tools.screening import (
 )
 from .llm.lmstudio import LMStudioError, local_client
 from .ledger.extraction import NoLoadedModel, extract
+from .ledger.grading import eval_ledger, ledger_sample
 from .ledger.storage import ledger_check
 from .llm.lmstudio_lifecycle import ModelLifecycleError, RestoreError
 from .hermes_timeout import HERMES_SKILL_TIMEOUT
@@ -206,7 +208,8 @@ def _extract(args: argparse.Namespace) -> int:
     if not (args.folder / "fetch.json").is_file():
         return _error("No fetch.json was found for this run.", _folder_command("fetch", args.folder))
     try:
-        report = extract(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run)
+        report = extract(args.folder, limit=args.limit, force=args.force, dry_run=args.dry_run,
+                         max_minutes=args.max_minutes)
     except NoLoadedModel:
         print(f"No model loaded in LM Studio. Load Qwen, then run: {retry}", file=sys.stderr)
         return 2
@@ -224,9 +227,53 @@ def _extract(args: argparse.Namespace) -> int:
           f"{report['claims_ok']} ok claim(s), {report['claims_flagged']} flagged claim(s).")
     if report["failures"]:
         return _error(f"{report['failures']} chunk(s) failed. See extract.json.", retry)
+    if report["status"] == "paused":
+        print(f"Extraction paused; rerun: {retry}")
+        return 0
     if not report["papers"]:
         return _error("No parsed papers found.", _folder_command("parse", args.folder))
     print(f"Ledger: {args.folder / 'ledger.jsonl'}")
+    return 0
+
+
+def _ledger_sample(args: argparse.Namespace) -> int:
+    if not (args.folder / "ledger.jsonl").is_file():
+        return _error("No ledger.jsonl was found for this run.", _folder_command("extract", args.folder))
+    try:
+        report = ledger_sample(args.folder, n=args.n, seed=args.seed, out=args.out)
+    except FileExistsError as error:
+        return _error(error, _folder_command("ledger-sample", args.folder, flags=f" --n {args.n} --seed {args.seed} --out <new.csv>"))
+    except (OSError, ValueError) as error:
+        return _error(error, "research-agent ledger-sample --help")
+    counts = report["status_counts"]
+    print(f"Sampled {report['sampled']}/{report['available']} records "
+          f"({counts.get('ok', 0)} ok, {counts.get('flagged', 0)} flagged).")
+    print(f"CSV: {report['csv']} | Guide and records: {report['markdown']}")
+    print(f"After grading, run: {_folder_command('eval-ledger', report['csv'])}")
+    return 0
+
+
+def _eval_ledger(args: argparse.Namespace) -> int:
+    try:
+        report, path = eval_ledger(args.csv)
+    except (OSError, ValueError, csv.Error) as error:
+        return _error(error, _folder_command("eval-ledger", args.csv))
+
+    def print_scores(label: str, scores: dict) -> None:
+        total = scores["records"]
+        if total == 0:
+            print(f"{label}: 0 records")
+            return
+        grades = " | ".join(f"{grade} {percent:.2f}%" for grade, percent in scores["grade_percent"].items())
+        errors = ", ".join(f"{key}={count}" for key, count in scores["error_type_counts"].items())
+        print(f"{label}: {total} records | {grades} | number errors {scores['number_error_percent']:.2f}%")
+        print(f"Error types: {errors}")
+
+    print_scores("Overall", report)
+    for status, scores in report["by_status"].items():
+        print_scores(status, scores)
+    print(f"{report['verdict']} (at least 90% correct, at most 2% with a number error)")
+    print(f"JSON: {path}")
     return 0
 
 
@@ -431,6 +478,15 @@ def _full_text_progress(folder: Path) -> tuple[list[str], int | None]:
         lines.append(f"Parse: {parsed['status']} | selected {parsed['selected']} | parsed {count} | left {left}")
     elif left is not None:
         lines.append(f"Parse: pending | parsed 0 | left {left}")
+    if (extract_path := folder / "extract.json").is_file():
+        extracted = _read_json(extract_path)
+        papers = extracted["papers"]
+        done = sum(paper["status"] in {"complete", "cached"} for paper in papers)
+        lines.append(f"Extract: {extracted['status']} | papers {done}/{len(papers)} | "
+                     f"claims ok {extracted['claims_ok']} | flagged {extracted['claims_flagged']} | "
+                     f"chunk failures {extracted['failures']}")
+    elif (folder / "parse.json").is_file():
+        lines.append("Extract: pending")
     return lines, left
 
 
@@ -497,7 +553,7 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             pipeline = Pipeline(args.resume)
-        status = pipeline.run(command_timeout=args.command_timeout, manage_lmstudio=args.manage_lmstudio)
+        status = pipeline.run(command_timeout=args.command_timeout)
         if status == "approval_declined":
             _print_scope(pipeline.read_scope())
             print(f"Run folder: {pipeline.folder}")
@@ -515,7 +571,7 @@ def _run(args: argparse.Namespace) -> int:
         for line in progress:
             print(line)
         print(f"Run folder: {pipeline.folder}")
-        if status == "paused":
+        if status in {"paused", "parsing_done"}:
             budget = pipeline.state["parse_budget"]
             timeout = args.command_timeout
             if budget["max_minutes"] == 0:
@@ -523,11 +579,15 @@ def _run(args: argparse.Namespace) -> int:
                 print("The terminal timeout is shorter than the safety reserve. "
                       f"Use a tracked background call with timeout={timeout}.")
             flags = f" --command-timeout {timeout}" if timeout is not None else ""
-            if args.manage_lmstudio:
-                flags += " --manage-lmstudio"
             resume = _folder_command("run --resume", pipeline.folder, flags=flags)
-            label = "Full-text work paused" if left is None else f"{left} papers left"
-            print(f"{label}; rerun: {resume}")
+            if status == "parsing_done":
+                print(f"Parsing done. Load Qwen in LM Studio, then run: {resume}")
+            else:
+                if steps["parse"]["status"] == "done":
+                    label = "Extraction paused"
+                else:
+                    label = "Full-text work paused" if left is None else f"{left} papers left"
+                print(f"{label}; rerun: {resume}")
     except Exception as error:
         if pipeline is None:
             if args.resume is not None:
@@ -540,9 +600,10 @@ def _run(args: argparse.Namespace) -> int:
         if isinstance(cause, RestoreError):
             return _restore_error(cause, pipeline.folder)
         flags = f" --command-timeout {args.command_timeout}" if args.command_timeout is not None else ""
-        if args.manage_lmstudio:
-            flags += " --manage-lmstudio"
         retry = _folder_command("run --resume", pipeline.folder, flags=flags)
+        if isinstance(cause, NoLoadedModel):
+            print(f"No model loaded in LM Studio. Load Qwen, then run: {retry}", file=sys.stderr)
+            return 2
         if isinstance(cause, GpuBusy):
             return _gpu_busy_error(cause, retry)
         return _error(error, retry)
@@ -743,7 +804,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Create a science review with traceable citations.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="Approve a scope, discover, screen, fetch, and parse papers.")
+    run = commands.add_parser("run", help="Approve a scope, discover, screen, fetch, parse, and extract evidence.")
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("topic", nargs="?", help="Topic for a new run.")
     source.add_argument("--resume", type=Path, metavar="FOLDER", help="Continue a saved run with its original options.")
@@ -759,7 +820,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--no-arxiv", action="store_true", help="Search only OpenAlex.")
     run.add_argument("--command-timeout", type=int, metavar="SECONDS",
                      help="Timeout allotted by the caller for this invocation (overrides the Hermes default).")
-    run.add_argument("--manage-lmstudio", action="store_true", help="Opt in to unloading and restoring LM Studio for parse.")
     scope = commands.add_parser(
         "scope", help="Show or edit a run awaiting approval.",
         description="Show or edit a run awaiting approval. Numbers refer to the scope before edits.",
@@ -820,6 +880,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     extraction.add_argument("--limit", type=int, metavar="N", help="Consider at most N parsed papers.")
     extraction.add_argument("--force", action="store_true", help="Re-extract cached papers.")
     extraction.add_argument("--dry-run", action="store_true", help="List chunks and estimated tokens without model calls.")
+    extraction.add_argument("--max-minutes", type=float, help="Stop starting new extraction chunks after this many minutes.")
+    grading_sample = commands.add_parser("ledger-sample", help="Sample evidence records for manual D-023 grading.")
+    grading_sample.add_argument("folder", type=Path)
+    grading_sample.add_argument("--n", type=int, default=50)
+    grading_sample.add_argument("--seed", type=int, default=1)
+    grading_sample.add_argument("--out", type=Path, help="New CSV path. The Markdown companion uses the same stem.")
+    grading_eval = commands.add_parser("eval-ledger", help="Score a completed D-023 grading CSV.")
+    grading_eval.add_argument("csv", type=Path)
     recall = commands.add_parser("recall", help="Measure discovery recall against a reference review.")
     recall.add_argument("folder", type=Path)
     recall.add_argument("--reference", required=True, help="DOI or OpenAlex work ID of the reference review.")
@@ -880,6 +948,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _ledger_check(args)
     if args.command == "extract":
         return _extract(args)
+    if args.command == "ledger-sample":
+        return _ledger_sample(args)
+    if args.command == "eval-ledger":
+        return _eval_ledger(args)
     if args.command == "recall":
         return _recall(args)
     if args.command == "preprints":
